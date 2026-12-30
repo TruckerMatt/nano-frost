@@ -141,7 +141,11 @@ async function main(): Promise<void> {
     const identities = pending.map(() => generateIdentityKeypair());
     const identityPublicKeys = Object.fromEntries(identities.map((k, i) => [String(i + 1), k.publicKey]));
     const confirmations = pending.map((p, i) =>
-      createKeyConfirmation({ pending: p, identityPrivateKey: identities[i].privateKey })
+      createKeyConfirmation({
+        pending: p,
+        identityPrivateKey: identities[i].privateKey,
+        dangerouslyAllowUnsavedShare: true, // Demo keys are thrown away.
+      })
     );
     const finalized = pending.map((p) =>
       confirmGroupKey({ pending: p, confirmations, identityPublicKeys })
@@ -172,6 +176,7 @@ async function main(): Promise<void> {
       console.log(
         JSON.stringify(
           {
+            warning: "Demo only: all shares are destroyed on exit. Never send funds to this address.",
             ciphersuite: pub.ciphersuite,
             threshold,
             maxSigners,
@@ -188,6 +193,7 @@ async function main(): Promise<void> {
       if (!ok) process.exitCode = 1;
     } finally {
       for (const f of finalized) f.keyPackage.signingShare.zeroize();
+      for (const p of pending) p.zeroize();
     }
     return;
   }
@@ -204,7 +210,7 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           warning:
-            "Demo summary only: secret shares are intentionally omitted from stdout. Use the library API with encrypted storage for real keys.",
+            "Demo only: the shares are destroyed on exit. Never send funds to this address. Use the library API with encrypted storage for real keys.",
           publicKeyPackage: result.publicKeyPackage,
         },
         null,
@@ -260,12 +266,17 @@ async function main(): Promise<void> {
     const allowedOrigins = originsRaw
       ? originsRaw.split(",").map((s) => s.trim()).filter(Boolean)
       : undefined;
+    // An empty variable (common in env files) means "not set". Beyond loopback the relay then refuses.
+    const authToken = process.env.NANO_FROST_AUTH_TOKEN || undefined;
+    if (authToken === undefined && process.env.NANO_FROST_AUTH_TOKEN !== undefined) {
+      console.error("Warning: NANO_FROST_AUTH_TOKEN is empty, so no token is required to connect.");
+    }
     const relay = await createCeremonyRelay({
       host,
       port,
       allowNonLoopback,
       allowedOrigins,
-      authToken: process.env.NANO_FROST_AUTH_TOKEN,
+      authToken,
       maxRoomParticipants,
       maxConnectionsPerIp: parseIntFlag(args, "--max-connections-per-ip", maxRoomParticipants),
     });

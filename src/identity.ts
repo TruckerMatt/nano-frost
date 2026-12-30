@@ -67,6 +67,11 @@ function parseIdentityKey(base64: string, type: "private" | "public"): KeyObject
   return key;
 }
 
+/** Throws unless the value is a well-formed Ed25519 identity public key. */
+export function assertIdentityPublicKey(publicKey: string): void {
+  parseIdentityKey(publicKey, "public");
+}
+
 function signedBytes(ceremonyId: string, from: ParticipantId, kind: string, payload: string): Buffer {
   return lengthPrefixedParts(SIGNATURE_CONTEXT, ceremonyId, from, kind, payload);
 }

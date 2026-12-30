@@ -112,6 +112,25 @@ export interface ExportedKeyPackage {
   groupAddress: string;
 }
 
+/**
+ * SECRET. Unconfirmed key, exported so a ceremony can be resumed after a crash. Not a finished key:
+ * it names no address on purpose, and nothing derived from it may be funded before confirmGroupKey().
+ */
+export interface ExportedPendingKey {
+  readonly format: "nano-frost-pending-key";
+  readonly v: 1;
+  readonly status: "UNCONFIRMED-DO-NOT-FUND";
+  readonly ceremonyId: string;
+  readonly transcriptDigest: HexString;
+  readonly id: ParticipantId;
+  readonly threshold: number;
+  readonly maxSigners: number;
+  readonly signingShareHex: HexString;
+  readonly vssCommitment: readonly HexString[];
+  /** Detects storage damage. */
+  readonly checksum: HexString;
+}
+
 /** Public-only verification material shared with coordinators and auditors. */
 export interface PublicKeyPackage {
   readonly ciphersuite: Ciphersuite;

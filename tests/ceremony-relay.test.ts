@@ -12,6 +12,7 @@ import {
   dkgRound1,
   dkgRound2,
   encryptPeerMessage,
+  exportPendingKey,
   generatePeerEncryptionKeypair,
   openDkgRound1Message,
   type DkgRound1Package,
@@ -282,7 +283,8 @@ describe("Hardened WebSocket ceremony relay", () => {
       );
 
       // Confirmation: every participant broadcasts its signed transcript digest.
-      pending.forEach((p, i) =>
+      pending.forEach((p, i) => {
+        exportPendingKey(p);
         sockets[i].send(
           JSON.stringify({
             type: "broadcast",
@@ -291,8 +293,8 @@ describe("Hardened WebSocket ceremony relay", () => {
               identityPrivateKey: identities.keys[i].privateKey,
             }),
           })
-        )
-      );
+        );
+      });
       const finalized = [];
       for (const id of [1, 2, 3]) {
         const confirmations: SignedCeremonyMessage[] = [];

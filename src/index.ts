@@ -13,6 +13,7 @@ export {
   type DkgRound2SharePackage,
   type EncryptedPeerEnvelope,
   type ExportedKeyPackage,
+  type ExportedPendingKey,
   type FrostSignature,
   type HexString,
   type KeyPackage,
@@ -76,6 +77,9 @@ export {
   computeDkgTranscriptDigest,
   confirmGroupKey,
   createKeyConfirmation,
+  exportPendingKey,
+  importPendingKey,
+  verifyKeyConfirmations,
   verifyPublicKeyPackage,
 } from "./group-key.js";
 

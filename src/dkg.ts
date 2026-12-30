@@ -151,6 +151,9 @@ function nanoPrivateKeyToScalar(privateKey: string | Uint8Array): bigint {
  * Splitting an existing key does not revoke it: whoever holds the original private key or its seed
  * can still spend alone. Move funds to a DKG address if that matters.
  *
+ * The dealer knows the address from the start. Do not fund it or delete the dealer's shares before
+ * verifyKeyConfirmations() accepts a confirmation from every participant.
+ *
  * Send each participant its ExportedKeyPackage privately plus the publicKeyPackage. Participants must
  * accept them with receiveDealerShare() and confirmGroupKey(), not by importing them directly.
  */
@@ -257,7 +260,8 @@ export function trustedDealerKeygen(options: {
 /**
  * Participant side of trusted-dealer key generation (RFC 9591 Appendix C.2 vss_verify): checks the
  * received share against the dealer's published coefficient commitments. The result stays pending
- * until every participant confirms seeing the same commitments (see confirmGroupKey()).
+ * until every participant confirms seeing the same commitments (see PendingGroupKey for the steps,
+ * including storing the share with exportPendingKey() before confirming).
  */
 export function receiveDealerShare(params: {
   ceremonyId: string;
@@ -489,8 +493,8 @@ export function dkgRound2(
  * Computes long-term share s_i, group public key Y, and public verifying shares Y_m.
  *
  * Returns a PendingGroupKey, not an address. Passing these checks does NOT prove that the other
- * participants received the same commitments: exchange createKeyConfirmation() messages and call
- * confirmGroupKey() before using or funding the key.
+ * participants received the same commitments: store exportPendingKey(), exchange
+ * createKeyConfirmation() messages, and call confirmGroupKey() before using or funding the key.
  */
 export function dkgFinalize(
   round2Secret: DkgRound2SecretPackage,

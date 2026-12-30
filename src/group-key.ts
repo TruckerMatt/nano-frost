@@ -2,9 +2,10 @@
 
 import { assertValidCeremonyId, lengthPrefixedParts } from "./encoding.js";
 import { nanoAddressToPublicKey, publicKeyToNanoAddress } from "./blake2b.js";
-import { signCeremonyMessage, verifyCeremonyMessage } from "./identity.js";
+import { assertIdentityPublicKey, signCeremonyMessage, verifyCeremonyMessage } from "./identity.js";
 import {
   IDENTITY,
+  assertValidParticipantId,
   assertValidThresholdParams,
   blake2b,
   bytesToHex,
@@ -15,13 +16,16 @@ import {
   modInverse,
   modL,
   scalarMul,
+  scalarMulBase,
   scalarToLeBytes,
   type EdPoint,
 } from "./math.js";
 import {
   CIPHERSUITE,
   FrostError,
+  SecretShareValue,
   type DkgRound1Package,
+  type ExportedPendingKey,
   type KeyPackage,
   type ParticipantId,
   type PublicKeyPackage,
@@ -176,15 +180,28 @@ export function verifyPublicKeyPackage(pkg: PublicKeyPackage): PublicKeyPackage 
   };
 }
 
-const pendingKeys = new WeakMap<
-  PendingGroupKey,
-  { keyPackage: KeyPackage; publicKeyPackage: PublicKeyPackage }
->();
+interface HeldKey {
+  readonly keyPackage: KeyPackage;
+  readonly publicKeyPackage: PublicKeyPackage;
+  exported: boolean;
+}
+
+const pendingKeys = new WeakMap<PendingGroupKey, HeldKey>();
+
+function heldKey(pending: PendingGroupKey): HeldKey {
+  const held = pendingKeys.get(pending);
+  if (!held) throw new FrostError("PENDING_KEY_CLOSED", "This pending key was destroyed");
+  return held;
+}
 
 /**
  * A generated key that is NOT yet safe to fund. It deliberately carries no address: a participant can
- * pass every local check and still hold shares that never combine with the others' shares. Exchange
- * confirmations and call confirmGroupKey() to obtain the key packages and address.
+ * pass every local check and still hold shares that never combine with the others' shares.
+ *
+ * 1. exportPendingKey() and store the result durably. Your confirmation lets others release and fund
+ *    the address, so your share must survive a crash from that moment on.
+ * 2. createKeyConfirmation() and send it to every participant.
+ * 3. confirmGroupKey() with everyone else's confirmations to obtain the key packages and address.
  */
 export class PendingGroupKey {
   readonly ceremonyId: string;
@@ -198,30 +215,153 @@ export class PendingGroupKey {
     ceremonyId: string,
     transcriptDigest: string,
     keyPackage: KeyPackage,
-    publicKeyPackage: PublicKeyPackage
+    publicKeyPackage: PublicKeyPackage,
+    /** True when restored from an export. */
+    exported = false
   ) {
     this.ceremonyId = ceremonyId;
     this.id = keyPackage.id;
     this.threshold = keyPackage.threshold;
     this.maxSigners = keyPackage.maxSigners;
     this.transcriptDigest = transcriptDigest;
-    pendingKeys.set(this, { keyPackage, publicKeyPackage });
+    pendingKeys.set(this, { keyPackage, publicKeyPackage, exported });
     Object.freeze(this);
   }
 
-  /** Destroys the unconfirmed secret share. */
+  /**
+   * Destroys this in-memory copy of the secret share. Key packages already returned by
+   * confirmGroupKey() keep their own copy.
+   *
+   * DANGER: once your confirmation has been sent, other participants may already have released and
+   * funded the address, even if you see a mismatch or missing confirmations. Destroying the last copy
+   * of your share can then lock the funds or leave them to the others.
+   */
   zeroize(): void {
     pendingKeys.get(this)?.keyPackage.signingShare.zeroize();
     pendingKeys.delete(this);
   }
 }
 
-/** Signs this participant's transcript digest for broadcast to every other participant. */
+const PENDING_FORMAT = "nano-frost-pending-key";
+const PENDING_STATUS = "UNCONFIRMED-DO-NOT-FUND";
+
+function pendingChecksum(d: Omit<ExportedPendingKey, "checksum">): string {
+  return bytesToHex(
+    blake2b(
+      lengthPrefixedParts(
+        `${CIPHERSUITE}:pending-key:v1`,
+        d.ceremonyId,
+        d.transcriptDigest,
+        d.id,
+        d.threshold,
+        d.maxSigners,
+        d.signingShareHex,
+        ...d.vssCommitment
+      ),
+      32
+    ),
+    false
+  );
+}
+
+/**
+ * Exports an unconfirmed key INCLUDING ITS SECRET SHARE, so that the ceremony can be resumed after a
+ * crash. Write it to encrypted, durable storage before calling createKeyConfirmation(). Keep it until
+ * the confirmed key package has been stored. Calling this function does not store anything by itself.
+ */
+export function exportPendingKey(pending: PendingGroupKey): ExportedPendingKey {
+  const held = heldKey(pending);
+  const { vssCommitment } = held.publicKeyPackage;
+  if (!vssCommitment) {
+    throw new FrostError("MISSING_VSS_COMMITMENT", "Pending key has no coefficient commitments");
+  }
+  const data = {
+    format: PENDING_FORMAT,
+    v: 1,
+    status: PENDING_STATUS,
+    ceremonyId: pending.ceremonyId,
+    transcriptDigest: pending.transcriptDigest,
+    id: pending.id,
+    threshold: pending.threshold,
+    maxSigners: pending.maxSigners,
+    signingShareHex: held.keyPackage.signingShare.exportHex(),
+    vssCommitment: [...vssCommitment],
+  } as const;
+  held.exported = true;
+  return { ...data, checksum: pendingChecksum(data) };
+}
+
+/** Restores an exported pending key, checking its integrity and the share against the commitments. */
+export function importPendingKey(data: ExportedPendingKey): PendingGroupKey {
+  const bad = (msg: string) => new FrostError("INVALID_PENDING_KEY", msg);
+  if (!data || typeof data !== "object" || data.format !== PENDING_FORMAT || data.v !== 1) {
+    throw bad("Not a supported pending key export");
+  }
+  const { ceremonyId, transcriptDigest, id, threshold, maxSigners, signingShareHex, vssCommitment } = data;
+  assertValidCeremonyId(ceremonyId);
+  assertValidThresholdParams(threshold, maxSigners);
+  assertValidParticipantId(id);
+  if (id > maxSigners) throw bad("Participant ID exceeds maxSigners");
+  if (typeof transcriptDigest !== "string" || !/^[0-9a-f]{64}$/.test(transcriptDigest)) {
+    throw bad("Malformed transcript digest");
+  }
+  if (
+    typeof signingShareHex !== "string" ||
+    !Array.isArray(vssCommitment) ||
+    vssCommitment.length !== threshold ||
+    !vssCommitment.every((c) => typeof c === "string")
+  ) {
+    throw bad("Malformed share or commitments");
+  }
+  if (data.checksum !== pendingChecksum(data)) {
+    throw bad("Checksum mismatch: the stored pending key is damaged");
+  }
+
+  const commitments = vssCommitment.map((c) => decodePointStrict(c));
+  const verifyingShares: Record<string, string> = {};
+  for (let m = 1; m <= maxSigners; m++) {
+    verifyingShares[String(m)] = encodePointHex(evalCommitmentPolynomial(commitments, BigInt(m)));
+  }
+  const groupPublicKey = encodePointHex(commitments[0]);
+  const groupAddress = publicKeyToNanoAddress(encodePoint(commitments[0]));
+  const share = hexToScalar(signingShareHex);
+  const verifyingShare = verifyingShares[String(id)];
+  if (share === 0n || encodePointHex(scalarMulBase(share)) !== verifyingShare) {
+    throw bad("Secret share does not match the commitments");
+  }
+  const shareBytes = scalarToLeBytes(share);
+  const signingShare = new SecretShareValue(shareBytes);
+  shareBytes.fill(0);
+  const common = { ciphersuite: CIPHERSUITE, threshold, maxSigners, groupPublicKey, groupAddress };
+  return new PendingGroupKey(
+    ceremonyId,
+    transcriptDigest,
+    { ...common, id, signingShare, verifyingShare },
+    { ...common, verifyingShares, vssCommitment: commitments.map(encodePointHex) },
+    true
+  );
+}
+
+/**
+ * Signs this participant's transcript digest for broadcast to every other participant.
+ *
+ * Sending it is the point of no return: the others may release and fund the address without hearing
+ * from you again. It is therefore refused until exportPendingKey() has been called, and the export
+ * must actually be in durable storage before the confirmation is sent.
+ */
 export function createKeyConfirmation(params: {
   pending: PendingGroupKey;
   identityPrivateKey: string;
+  /** Opt-out for tests and demos: a crash after sending can lose the share and lock the funds. */
+  dangerouslyAllowUnsavedShare?: boolean;
 }): SignedCeremonyMessage {
-  const { pending, identityPrivateKey } = params;
+  const { pending, identityPrivateKey, dangerouslyAllowUnsavedShare } = params;
+  if (!heldKey(pending).exported && dangerouslyAllowUnsavedShare !== true) {
+    throw new FrostError(
+      "PENDING_KEY_NOT_EXPORTED",
+      "Store the result of exportPendingKey() before confirming: others may fund the address right after"
+    );
+  }
   return signCeremonyMessage({
     ceremonyId: pending.ceremonyId,
     from: pending.id,
@@ -232,28 +372,33 @@ export function createKeyConfirmation(params: {
 }
 
 /**
- * Releases the key packages and address once EVERY other participant has signed the same transcript
- * digest. A missing or badly signed confirmation throws and can be retried. A validly signed but
- * different digest means participants saw different data: the share is destroyed and the ceremony
- * must be restarted with a new ceremony ID.
+ * Checks that every participant (except `ownId`, if given) signed `transcriptDigest`, and returns one
+ * matching confirmation per participant. All candidates are considered: invalid messages are ignored,
+ * and a conflicting confirmation does not outweigh a matching one from the same participant.
+ *
+ * confirmGroupKey() does this for participants. A trusted dealer calls it with computeDealerDigest()
+ * before funding the address or deleting its copies of the shares.
  */
-export function confirmGroupKey(params: {
-  pending: PendingGroupKey;
+export function verifyKeyConfirmations(params: {
+  ceremonyId: string;
+  transcriptDigest: string;
+  maxSigners: number;
+  ownId?: ParticipantId;
   confirmations: readonly SignedCeremonyMessage[];
-  /** Pinned identity public key of every other participant, keyed by participant ID. */
+  /** Pinned identity public key of every checked participant, keyed by participant ID. */
   identityPublicKeys: Readonly<Record<string, string>>;
-}): { keyPackage: KeyPackage; publicKeyPackage: PublicKeyPackage } {
-  const { pending, confirmations, identityPublicKeys } = params;
-  const held = pendingKeys.get(pending);
-  if (!held) {
-    throw new FrostError("PENDING_KEY_CLOSED", "This pending key was already confirmed or destroyed");
-  }
+}): SignedCeremonyMessage[] {
+  const { ceremonyId, transcriptDigest, maxSigners, ownId, confirmations, identityPublicKeys } = params;
+  assertValidCeremonyId(ceremonyId);
+  assertValidThresholdParams(2, maxSigners);
 
   const pinned = new Set<string>();
+  const matching: SignedCeremonyMessage[] = [];
   const missing: number[] = [];
   const mismatched: number[] = [];
-  for (let peer = 1; peer <= pending.maxSigners; peer++) {
-    if (peer === pending.id) continue;
+  let ignored = 0;
+  for (let peer = 1; peer <= maxSigners; peer++) {
+    if (peer === ownId) continue;
     const identityPublicKey = Object.hasOwn(identityPublicKeys, String(peer))
       ? identityPublicKeys[String(peer)]
       : undefined;
@@ -263,36 +408,92 @@ export function confirmGroupKey(params: {
     if (pinned.has(identityPublicKey)) {
       throw new FrostError("DUPLICATE_IDENTITY_KEY", "Two participants share one pinned identity key");
     }
+    assertIdentityPublicKey(identityPublicKey);
     pinned.add(identityPublicKey);
 
-    const message = confirmations.find((c) => c?.from === peer);
-    if (!message) {
-      missing.push(peer);
-      continue;
+    let match: SignedCeremonyMessage | undefined;
+    let conflicting = false;
+    for (const message of confirmations) {
+      if (message?.from !== peer) continue;
+      let digest: string;
+      try {
+        digest = verifyCeremonyMessage({
+          message,
+          expectedCeremonyId: ceremonyId,
+          expectedFrom: peer,
+          expectedKind: KIND_KEY_CONFIRMATION,
+          identityPublicKey,
+        });
+      } catch (err) {
+        if (!(err instanceof FrostError)) throw err;
+        ignored++;
+        continue;
+      }
+      if (digest === transcriptDigest) {
+        match = message;
+        break;
+      }
+      conflicting = true;
     }
-    const digest = verifyCeremonyMessage({
-      message,
-      expectedCeremonyId: pending.ceremonyId,
-      expectedFrom: peer,
-      expectedKind: KIND_KEY_CONFIRMATION,
-      identityPublicKey,
-    });
-    if (digest !== pending.transcriptDigest) mismatched.push(peer);
+    if (match) matching.push(match);
+    else if (conflicting) mismatched.push(peer);
+    else missing.push(peer);
   }
 
   if (mismatched.length > 0) {
-    pending.zeroize();
     throw new FrostError(
       "TRANSCRIPT_MISMATCH",
-      `Participants ${mismatched.join(", ")} hold a different transcript. Do not fund this key: restart with a new ceremony ID`
+      `Participants ${mismatched.join(", ")} confirmed a different transcript. Do not fund this key, but ` +
+        "keep your share: if you already sent your confirmation, others may have released the address. " +
+        "Ask every participant for all confirmations they received and try again"
     );
   }
   if (missing.length > 0) {
     throw new FrostError(
       "MISSING_CONFIRMATION",
-      `Still waiting for key confirmations from participants ${missing.join(", ")}`
+      `Still waiting for valid key confirmations from participants ${missing.join(", ")}` +
+        (ignored > 0 ? ` (${ignored} invalid messages ignored)` : "")
     );
   }
-  pendingKeys.delete(pending);
-  return held;
+  return matching;
+}
+
+/**
+ * Releases the key packages and address once EVERY other participant has signed the same transcript
+ * digest. On any failure the pending key and its share are kept, so the call can be repeated with more
+ * confirmations. Only PendingGroupKey.zeroize() destroys the share.
+ *
+ * Store the returned key packages, forward the returned `confirmations` to every other participant,
+ * and fund the address only after each of them reports that it finished too.
+ */
+export function confirmGroupKey(params: {
+  pending: PendingGroupKey;
+  /** Everything received so far, in any order. Forwarded copies are as good as originals. */
+  confirmations: readonly SignedCeremonyMessage[];
+  /** Pinned identity public key of every other participant, keyed by participant ID. */
+  identityPublicKeys: Readonly<Record<string, string>>;
+}): {
+  keyPackage: KeyPackage;
+  publicKeyPackage: PublicKeyPackage;
+  /** One matching confirmation per other participant. Lets anyone who is stuck finish as well. */
+  confirmations: SignedCeremonyMessage[];
+} {
+  const { pending, identityPublicKeys } = params;
+  const held = heldKey(pending);
+  const confirmations = verifyKeyConfirmations({
+    ceremonyId: pending.ceremonyId,
+    transcriptDigest: pending.transcriptDigest,
+    maxSigners: pending.maxSigners,
+    ownId: pending.id,
+    confirmations: params.confirmations,
+    identityPublicKeys,
+  });
+  const shareBytes = held.keyPackage.signingShare.toBytes();
+  const signingShare = new SecretShareValue(shareBytes);
+  shareBytes.fill(0);
+  return {
+    keyPackage: { ...held.keyPackage, signingShare },
+    publicKeyPackage: held.publicKeyPackage,
+    confirmations,
+  };
 }

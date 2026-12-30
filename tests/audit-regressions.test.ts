@@ -8,6 +8,7 @@ import {
   FrostBlameError,
   FrostError,
   aggregateSignatures,
+  computeDealerDigest,
   confirmGroupKey,
   createCeremonyRelay,
   createDkgRound1Message,
@@ -18,9 +19,11 @@ import {
   encodePoint,
   encodePointHex,
   exportKeyPackage,
+  exportPendingKey,
   finalizeNanoStateBlock,
   generatePeerEncryptionKeypair,
   importKeyPackage,
+  importPendingKey,
   modL,
   openDkgRound1Message,
   publicKeyToNanoAddress,
@@ -31,15 +34,21 @@ import {
   signCeremonyMessage,
   signNanoBlockRound2,
   signRound1,
+  signRound2,
   summarizeNanoStateBlock,
   trustedDealerKeygen,
   verifyCeremonyMessage,
+  verifyKeyConfirmations,
+  verifyNanoSignature,
   verifyPublicKeyPackage,
   verifySignedNanoStateBlock,
   type DkgRound1Package,
+  type KeyPackage,
   type NanoBlockIntent,
+  type PendingGroupKey,
   type PrepareNanoStateBlockInput,
   type PublicKeyPackage,
+  type SignedCeremonyMessage,
 } from "../src/index.js";
 import { evalPolynomial, hashDkgPok } from "../src/math.js";
 import { confirmAll, makeIdentities, runDkgToPending, runFullDkg } from "./helpers.js";
@@ -107,16 +116,22 @@ describe("F1: DKG equivocation", () => {
       payload: f1.transcriptDigest,
       identityPrivateKey: ids.keys[2].privateKey,
     });
+    exportPendingKey(f2);
     const fromP2 = createKeyConfirmation({ pending: f2, identityPrivateKey: ids.keys[1].privateKey });
     const attempt = () =>
       confirmGroupKey({ pending: f1, confirmations: [fromP2, fromP3], identityPublicKeys: ids.pinned });
     expect(codeOf(attempt)).toBe("TRANSCRIPT_MISMATCH");
+    // The share survives, because nobody can know here whether others already finished.
+    expect(codeOf(attempt)).toBe("TRANSCRIPT_MISMATCH");
+    expect(exportPendingKey(f1).signingShareHex).toMatch(/^[0-9a-f]{64}$/);
+    f1.zeroize();
     expect(codeOf(attempt)).toBe("PENDING_KEY_CLOSED");
   });
 
   it("requires every participant's authentic confirmation and allows retrying", () => {
     const { pending, ceremonyId } = runDkgToPending(2, 3);
     const ids = makeIdentities(3);
+    for (const p of pending) exportPendingKey(p);
     const [c1, c2, c3] = pending.map((p, i) =>
       createKeyConfirmation({ pending: p, identityPrivateKey: ids.keys[i].privateKey })
     );
@@ -124,8 +139,8 @@ describe("F1: DKG equivocation", () => {
       confirmGroupKey({ pending: pending[0], confirmations, identityPublicKeys });
 
     expect(codeOf(() => confirm([c1, c2]))).toBe("MISSING_CONFIRMATION");
-    expect(codeOf(() => confirm([c2, { ...c2, from: 3 }]))).toBe("INVALID_IDENTITY_SIGNATURE");
-    expect(codeOf(() => confirm([c2, { ...c3, ceremonyId: "old" }]))).toBe("SIGNED_MESSAGE_MISMATCH");
+    expect(codeOf(() => confirm([c2, { ...c2, from: 3 }]))).toBe("MISSING_CONFIRMATION");
+    expect(codeOf(() => confirm([c2, { ...c3, ceremonyId: "old" }]))).toBe("MISSING_CONFIRMATION");
     expect(codeOf(() => confirm([c2, c3], { "2": ids.pinned["2"] }))).toBe("MISSING_IDENTITY_KEY");
     expect(codeOf(() => confirm([c2, c3], { ...ids.pinned, "3": ids.pinned["2"] }))).toBe(
       "DUPLICATE_IDENTITY_KEY"
@@ -137,8 +152,145 @@ describe("F1: DKG equivocation", () => {
       payload: c3.payload,
       identityPrivateKey: makeIdentities(1).keys[0].privateKey,
     });
-    expect(codeOf(() => confirm([c2, forged]))).toBe("INVALID_IDENTITY_SIGNATURE");
-    expect(confirm([c2, c3]).publicKeyPackage.groupAddress).toMatch(/^nano_/);
+    expect(codeOf(() => confirm([c2, forged]))).toBe("MISSING_CONFIRMATION");
+    expect(codeOf(() => confirm([c2, c3], { ...ids.pinned, "3": "AAAA" }))).toBe("INVALID_IDENTITY_KEY");
+    // Forged or broken messages placed first do not block the genuine one.
+    const junk = [null, { from: 3 }, { ...c3, signature: 5 }] as unknown as (typeof c1)[];
+    expect(confirm([...junk, forged, c2, c3]).publicKeyPackage.groupAddress).toMatch(/^nano_/);
+  });
+});
+
+function signWith(keys: { keyPackage: KeyPackage; publicKeyPackage: PublicKeyPackage }[]): boolean {
+  const message = new Uint8Array(32).fill(9);
+  const round1 = keys.map((k) => signRound1(k.keyPackage));
+  const commitments = round1.map((r) => r.commitments);
+  const signatureShares = keys.map((k, i) =>
+    signRound2({ keyPackage: k.keyPackage, nonces: round1[i].nonces, commitments, message })
+  );
+  const { publicKeyPackage } = keys[0];
+  const { signature } = aggregateSignatures({ publicKeyPackage, commitments, signatureShares, message });
+  return verifyNanoSignature(publicKeyPackage.groupPublicKey, signature, message);
+}
+
+describe("B1: equivocating on the confirmation", () => {
+  it("cannot destroy an honest share after another member released the address", () => {
+    const { pending, ceremonyId } = runDkgToPending(2, 3);
+    const [a, b, m] = pending;
+    const ids = makeIdentities(3);
+    for (const p of pending) exportPendingKey(p);
+    const [fromA, fromB, goodFromM] = pending.map((p, i) =>
+      createKeyConfirmation({ pending: p, identityPrivateKey: ids.keys[i].privateKey })
+    );
+    const junkFromM = signCeremonyMessage({
+      ceremonyId,
+      from: 3,
+      kind: "key-confirmation",
+      payload: "00".repeat(32),
+      identityPrivateKey: ids.keys[2].privateKey,
+    });
+    m.zeroize();
+
+    // M completes A, but sends B a validly signed conflicting confirmation.
+    const keyA = confirmGroupKey({
+      pending: a,
+      confirmations: [fromB, goodFromM],
+      identityPublicKeys: ids.pinned,
+    });
+    const confirmB = (confirmations: SignedCeremonyMessage[]) =>
+      confirmGroupKey({ pending: b, confirmations, identityPublicKeys: ids.pinned });
+    expect(codeOf(() => confirmB([fromA, junkFromM]))).toBe("TRANSCRIPT_MISMATCH");
+    expect(codeOf(() => confirmB([fromA, junkFromM]))).toBe("TRANSCRIPT_MISMATCH");
+
+    // A forwards what it received; B finishes although it also saw the conflicting message.
+    const keyB = confirmB([fromA, junkFromM, ...keyA.confirmations]);
+    expect(keyB.publicKeyPackage).toEqual(keyA.publicKeyPackage);
+    b.zeroize(); // The released key package has its own copy of the share.
+    expect(signWith([keyA, keyB])).toBe(true);
+  });
+});
+
+describe("B2: a crash after confirming does not lose the share", () => {
+  function viaDealer(): PendingGroupKey[] {
+    const dealer = trustedDealerKeygen({ threshold: 2, maxSigners: 2 });
+    return [1, 2].map((id) =>
+      receiveDealerShare({
+        ceremonyId: "dealer-crash",
+        keyPackage: exportKeyPackage(dealer.keyPackages[String(id)]),
+        publicKeyPackage: dealer.publicKeyPackage,
+      })
+    );
+  }
+
+  it.each([
+    ["DKG", () => runDkgToPending(2, 2).pending],
+    ["dealer", viaDealer],
+  ])("resumes from the stored pending key (%s)", (_name, start) => {
+    const [a, b] = start();
+    const ids = makeIdentities(2);
+    const confirmB = () => createKeyConfirmation({ pending: b, identityPrivateKey: ids.keys[1].privateKey });
+    expect(codeOf(confirmB)).toBe("PENDING_KEY_NOT_EXPORTED");
+    const stored = JSON.stringify(exportPendingKey(b));
+    const fromB = confirmB();
+    exportPendingKey(a);
+    const fromA = createKeyConfirmation({ pending: a, identityPrivateKey: ids.keys[0].privateKey });
+    const keyA = confirmGroupKey({ pending: a, confirmations: [fromB], identityPublicKeys: ids.pinned });
+    expect(stored).not.toMatch(/nano_|groupAddress|groupPublicKey/);
+    expect(stored).toContain("UNCONFIRMED-DO-NOT-FUND");
+
+    // B's process dies here and restarts with only the stored export.
+    b.zeroize();
+    expect(codeOf(confirmB)).toBe("PENDING_KEY_CLOSED");
+    const restored = importPendingKey(JSON.parse(stored));
+    expect(createKeyConfirmation({ pending: restored, identityPrivateKey: ids.keys[1].privateKey })).toEqual(fromB);
+    const keyB = confirmGroupKey({ pending: restored, confirmations: [fromA], identityPublicKeys: ids.pinned });
+    expect(keyB.publicKeyPackage).toEqual(keyA.publicKeyPackage);
+    expect(signWith([keyA, keyB])).toBe(true);
+  });
+
+  it("rejects damaged exports and offers a named opt-out", () => {
+    const [a, b] = runDkgToPending(2, 2).pending;
+    const good = exportPendingKey(a);
+    const other = exportPendingKey(b);
+    for (const bad of [
+      null,
+      { ...good, v: 2 },
+      { ...good, id: 2 },
+      { ...good, transcriptDigest: "00".repeat(32) },
+      { ...good, signingShareHex: other.signingShareHex },
+      { ...good, vssCommitment: [...good.vssCommitment].reverse() },
+      { ...good, vssCommitment: undefined },
+    ]) {
+      expect(codeOf(() => importPendingKey(bad as typeof good))).toBe("INVALID_PENDING_KEY");
+    }
+    const fresh = runDkgToPending(2, 2).pending[0];
+    const identityPrivateKey = makeIdentities(1).keys[0].privateKey;
+    expect(
+      createKeyConfirmation({ pending: fresh, identityPrivateKey, dangerouslyAllowUnsavedShare: true }).from
+    ).toBe(1);
+  });
+
+  it("lets a dealer check all confirmations before funding or deleting shares", () => {
+    const dealer = trustedDealerKeygen({ threshold: 2, maxSigners: 2 });
+    const ids = makeIdentities(2);
+    const confirmations = [1, 2].map((id) => {
+      const pending = receiveDealerShare({
+        ceremonyId: "dealer-check",
+        keyPackage: exportKeyPackage(dealer.keyPackages[String(id)]),
+        publicKeyPackage: dealer.publicKeyPackage,
+      });
+      exportPendingKey(pending);
+      return createKeyConfirmation({ pending, identityPrivateKey: ids.keys[id - 1].privateKey });
+    });
+    const check = (received: SignedCeremonyMessage[]) =>
+      verifyKeyConfirmations({
+        ceremonyId: "dealer-check",
+        transcriptDigest: computeDealerDigest("dealer-check", dealer.publicKeyPackage),
+        maxSigners: 2,
+        confirmations: received,
+        identityPublicKeys: ids.pinned,
+      });
+    expect(codeOf(() => check([confirmations[0]]))).toBe("MISSING_CONFIRMATION");
+    expect(check(confirmations)).toEqual(confirmations);
   });
 });
 
@@ -242,7 +394,7 @@ describe("F3/F8/F10: relay exposure and lifecycle", () => {
     }
   });
 
-  it("applies NANO_FROST_AUTH_TOKEN in the CLI relay", async () => {
+  async function cliRelayStatus(authToken: string): Promise<number> {
     const bundle = buildSync({
       entryPoints: ["src/cli.ts"],
       bundle: true,
@@ -252,8 +404,8 @@ describe("F3/F8/F10: relay exposure and lifecycle", () => {
       packages: "external",
     }).outputFiles[0].text;
     const child = spawn(process.execPath, ["--input-type=module", "-", "relay", "--port", "0"], {
-      env: { ...process.env, NANO_FROST_AUTH_TOKEN: "cli-token-0123456789" },
-      stdio: ["pipe", "pipe", "inherit"],
+      env: { ...process.env, NANO_FROST_AUTH_TOKEN: authToken },
+      stdio: ["pipe", "pipe", "ignore"],
     });
     try {
       child.stdin.end(bundle);
@@ -261,14 +413,24 @@ describe("F3/F8/F10: relay exposure and lifecycle", () => {
       const url = /ws:\/\/\S+/.exec(line.toString("utf8"))?.[0];
       const ws = new WebSocket(`${url}?room=cli_room_1&id=3`);
       ws.on("error", () => {});
-      const [, res] = await once(ws, "unexpected-response");
-      expect(res.statusCode).toBe(401);
-      res.destroy();
+      const status = await new Promise<number>((resolve) => {
+        ws.once("open", () => resolve(101));
+        ws.once("unexpected-response", (_req, res) => {
+          res.destroy();
+          resolve(res.statusCode ?? 0);
+        });
+      });
       ws.terminate();
+      return status;
     } finally {
       child.kill();
       await once(child, "exit");
     }
+  }
+
+  it("applies NANO_FROST_AUTH_TOKEN in the CLI relay and treats an empty one as unset", async () => {
+    expect(await cliRelayStatus("cli-token-0123456789")).toBe(401);
+    expect(await cliRelayStatus("")).toBe(101);
   });
 
   it("rejects instead of crashing when the port is in use", async () => {

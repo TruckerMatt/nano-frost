@@ -4,6 +4,7 @@ import {
   dkgFinalize,
   dkgRound1,
   dkgRound2,
+  exportPendingKey,
   generateCeremonyId,
   generateIdentityKeypair,
   type DkgRound2SharePackage,
@@ -19,9 +20,10 @@ export function makeIdentities(n: number): { keys: IdentityKeypair[]; pinned: Re
 /** Exchanges key confirmations between all participants and releases every key. */
 export function confirmAll(pending: PendingGroupKey[]) {
   const ids = makeIdentities(pending.length);
-  const confirmations = pending.map((p) =>
-    createKeyConfirmation({ pending: p, identityPrivateKey: ids.keys[p.id - 1].privateKey })
-  );
+  const confirmations = pending.map((p) => {
+    exportPendingKey(p);
+    return createKeyConfirmation({ pending: p, identityPrivateKey: ids.keys[p.id - 1].privateKey });
+  });
   return pending.map((p) =>
     confirmGroupKey({ pending: p, confirmations, identityPublicKeys: ids.pinned })
   );
