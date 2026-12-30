@@ -37,6 +37,8 @@ node dist/cli.js relay --port 8787
 NANO_FROST_AUTH_TOKEN=<long random token> node dist/cli.js relay --host 0.0.0.0 --allow-non-loopback
 ```
 
+An empty `NANO_FROST_AUTH_TOKEN` counts as unset: a loopback relay then starts **without** authentication and prints a warning. If you publish a loopback relay through a reverse proxy, make sure the token is really set, otherwise anyone who can reach the proxy can connect.
+
 The relay speaks plain `ws://`, so put it behind a TLS proxy when it is reachable from other machines. Rooms hold 16 participants by default; use `--max-room-participants` and `--max-connections-per-ip` for larger groups (up to 255). Behind a proxy all clients share one address, so size the per-IP limit for all rooms together. The token controls who may connect, not who they claim to be: anyone holding it can occupy a free participant ID or send broadcasts, which is why broadcasts must be signed.
 
 ### Library Usage (2-of-3 Signing a Nano State Block)
@@ -112,7 +114,7 @@ const confirmations = pending.map((p, i) =>
 const keys = pending.map((p) => confirmGroupKey({ pending: p, confirmations, identityPublicKeys }));
 const pub = keys[0].publicKeyPackage;
 //    Now store exportKeyPackage(keys[i].keyPackage) and the public key package, forward
-//    keys[i].confirmations to everyone, and fund the address only after ALL participants report
+//    keys[i].confirmations plus your own to everyone, and fund the address only after ALL participants report
 //    that they finished and stored their share.
 
 // 5. Open the account by receiving 1 XNO. Each signer states what it expects the block to do.
@@ -154,7 +156,7 @@ const signedBlock = finalizeNanoStateBlock(results[0].prepared, signature);
 
 Sending your confirmation is the point of no return. From then on others may release the address and fund it without hearing from you again. **After sending it, never delete your share just because you see an error.**
 
-- **`MISSING_CONFIRMATION`:** wait, or ask any participant to forward the confirmations it has. They are signed, so forwarded copies are as good as originals. Invalid messages are ignored.
+- **`MISSING_CONFIRMATION`:** wait, or ask any participant to forward the confirmations it has, including its own (the list `confirmGroupKey` returns contains only the other participants' confirmations). They are signed, so forwarded copies are as good as originals. Invalid messages are ignored.
 - **`TRANSCRIPT_MISMATCH`:** somebody signed a different transcript. Do not fund the address, and tell everyone not to. Your share is kept. The named participant may have sent a matching confirmation to others, who may already have the address. Collect every confirmation the others received and call `confirmGroupKey()` again: one matching confirmation per participant is enough, even next to a conflicting one.
 - **When may you delete the share (`zeroize()` and the stored export)?** If you never sent your confirmation, at any time. If you did send it, only if a participant you trust tells you directly that it signed a different digest and never yours, because then nobody can complete your version. A conflicting message from the suspect alone proves nothing. When in doubt, keep the share.
 - Restart with a new ceremony ID and new Round 1 packages. Never run or confirm the same ceremony twice.

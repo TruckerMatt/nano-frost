@@ -475,7 +475,7 @@ export function confirmGroupKey(params: {
 }): {
   keyPackage: KeyPackage;
   publicKeyPackage: PublicKeyPackage;
-  /** One matching confirmation per other participant. Lets anyone who is stuck finish as well. */
+  /** One matching confirmation per other participant. Forward these TOGETHER WITH YOUR OWN confirmation, which is not in this list, so that anyone who is stuck can finish as well. */
   confirmations: SignedCeremonyMessage[];
 } {
   const { pending, identityPublicKeys } = params;
