@@ -1,0 +1,47 @@
+{
+  "name": "nano-frost",
+  "version": "0.1.0",
+  "description": "FROST t-of-n threshold signatures (RFC 9591) over Ed25519-BLAKE2b-512 for Nano (XNO) — 2-of-3 escrow, multisig, and social recovery with zero L1 protocol changes",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TruckerMatt/nano-frost.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "nano-frost": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SPEC.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.8.1",
+    "nanocurrency-web": "^2.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.0",
+    "vitest": "^3.2.7"
+  }
+}
