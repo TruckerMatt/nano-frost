@@ -4,8 +4,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { ed25519 } from "@noble/curves/ed25519";
 import { blake2b, bytesToHex, hexToBytes } from "./blake2b.js";
+import { assertValidCeremonyId } from "./encoding.js";
 import {
   CIPHERSUITE,
+  FrostBlameError,
   FrostError,
   type HexString,
   type ParticipantId,
@@ -284,24 +286,20 @@ export function hashH5(encodedCommitmentList: Uint8Array): Uint8Array {
   return blake2b(concatBytes(CONTEXT_BYTES, TAG_COM, encodedCommitmentList), 64);
 }
 
-/** Domain-separated DKG Schnorr proof-of-knowledge challenge hash (optionally bound to ceremonyId). */
+/** Domain-separated DKG Schnorr proof-of-knowledge challenge hash, bound to ceremonyId. */
 export function hashDkgPok(
   participantId: ParticipantId,
   commitment0Bytes: Uint8Array,
   RBytes: Uint8Array,
-  ceremonyId?: string
+  ceremonyId: string
 ): bigint {
+  assertValidCeremonyId(ceremonyId);
   const idBytes = scalarToLeBytes(BigInt(participantId));
-  if (ceremonyId !== undefined) {
-    const cidBytes = new TextEncoder().encode(ceremonyId);
-    const lenBuf = new Uint8Array(4);
-    new DataView(lenBuf.buffer).setUint32(0, cidBytes.length, false);
-    return wideBytesToScalar(
-      blake2b(concatBytes(CONTEXT_BYTES, TAG_DKG, lenBuf, cidBytes, idBytes, commitment0Bytes, RBytes), 64)
-    );
-  }
+  const cidBytes = new TextEncoder().encode(ceremonyId);
+  const lenBuf = new Uint8Array(4);
+  new DataView(lenBuf.buffer).setUint32(0, cidBytes.length, false);
   return wideBytesToScalar(
-    blake2b(concatBytes(CONTEXT_BYTES, TAG_DKG, idBytes, commitment0Bytes, RBytes), 64)
+    blake2b(concatBytes(CONTEXT_BYTES, TAG_DKG, lenBuf, cidBytes, idBytes, commitment0Bytes, RBytes), 64)
   );
 }
 
@@ -358,6 +356,19 @@ export function lagrangeCoefficient(
   return modL(num * modInverse(den));
 }
 
+/** Decodes one participant's signing commitments, attributing malformed points to that participant. */
+export function decodeSigningCommitments(c: SigningCommitments): { D: EdPoint; E: EdPoint } {
+  try {
+    return { D: decodePointStrict(c.hiding), E: decodePointStrict(c.binding) };
+  } catch (err) {
+    throw new FrostBlameError(
+      c.id,
+      "INVALID_COMMITMENT",
+      `Invalid signing commitment: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
 /**
  * Canonically encodes and sorts signing commitments by ascending participant ID.
  * Validates uniqueness, participant IDs, and strict canonical prime-order points.
@@ -376,8 +387,7 @@ export function encodeCommitmentList(commitments: readonly SigningCommitments[])
       throw new FrostError("DUPLICATE_COMMITMENT", `Duplicate commitment from participant ${c.id}`);
     }
     seen.add(c.id);
-    const D = decodePointStrict(c.hiding);
-    const E = decodePointStrict(c.binding);
+    const { D, E } = decodeSigningCommitments(c);
     parts.push(scalarToLeBytes(BigInt(c.id)), encodePoint(D), encodePoint(E));
   }
 
@@ -421,8 +431,7 @@ export function computeGroupCommitment(
         `Missing binding factor for participant ${c.id}`
       );
     }
-    const D = decodePointStrict(c.hiding);
-    const E = decodePointStrict(c.binding);
+    const { D, E } = decodeSigningCommitments(c);
     R = R.add(D).add(scalarMul(E, rho));
   }
   if (R.is0()) {

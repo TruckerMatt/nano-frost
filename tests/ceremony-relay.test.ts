@@ -3,17 +3,23 @@ import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
   FrostError,
+  confirmGroupKey,
   createCeremonyRelay,
+  createDkgRound1Message,
+  createKeyConfirmation,
   decryptPeerMessage,
   dkgFinalize,
   dkgRound1,
   dkgRound2,
   encryptPeerMessage,
   generatePeerEncryptionKeypair,
+  openDkgRound1Message,
   type DkgRound1Package,
   type DkgRound2SharePackage,
   type EncryptedPeerEnvelope,
+  type SignedCeremonyMessage,
 } from "../src/index.js";
+import { makeIdentities } from "./helpers.js";
 
 function waitForOpen(ws: WebSocket): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -197,13 +203,19 @@ describe("Hardened WebSocket ceremony relay", () => {
         throw new Error(`Timed out waiting for message on peer ${id}`);
       };
 
-      // Round 1: broadcast public DKG Round 1 packages + X25519 pubkeys.
-      const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3 }));
+      // Round 1: broadcast identity-signed Round 1 packages + per-ceremony X25519 pubkeys.
+      const identities = makeIdentities(3);
+      const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3, ceremonyId }));
       for (let i = 0; i < 3; i++) {
         sockets[i].send(
           JSON.stringify({
             type: "broadcast",
-            payload: { round: 1, pkg: r1[i].round1Package, encPub: encKeys[i].publicKey },
+            payload: createDkgRound1Message({
+              ceremonyId,
+              round1Package: r1[i].round1Package,
+              encryptionPublicKey: encKeys[i].publicKey,
+              identityPrivateKey: identities.keys[i].privateKey,
+            }),
           })
         );
       }
@@ -214,11 +226,18 @@ describe("Hardened WebSocket ceremony relay", () => {
         for (let count = 0; count < 2; count++) {
           const msg = await waitForMsg(
             id,
-            (m) => m.type === "broadcast" && (m.payload as { round?: number })?.round === 1
+            (m) =>
+              m.type === "broadcast" && (m.payload as SignedCeremonyMessage).kind === "dkg-round1"
           );
-          const payload = msg.payload as { pkg: DkgRound1Package; encPub: string };
-          r1ByPeer[id].push(payload.pkg);
-          encPubByPeer[id][payload.pkg.id] = payload.encPub;
+          const from = msg.from as number;
+          const opened = openDkgRound1Message({
+            message: msg.payload as SignedCeremonyMessage,
+            expectedCeremonyId: ceremonyId,
+            expectedFrom: from,
+            identityPublicKey: identities.pinned[String(from)],
+          });
+          r1ByPeer[id].push(opened.round1Package);
+          encPubByPeer[id][from] = opened.encryptionPublicKey;
         }
       }
 
@@ -258,9 +277,42 @@ describe("Hardened WebSocket ceremony relay", () => {
         }
       }
 
-      const finalized = [1, 2, 3].map((id) =>
+      const pending = [1, 2, 3].map((id) =>
         dkgFinalize(r2[id - 1].secretPackage, r1ByPeer[id], sharesByPeer[id])
       );
+
+      // Confirmation: every participant broadcasts its signed transcript digest.
+      pending.forEach((p, i) =>
+        sockets[i].send(
+          JSON.stringify({
+            type: "broadcast",
+            payload: createKeyConfirmation({
+              pending: p,
+              identityPrivateKey: identities.keys[i].privateKey,
+            }),
+          })
+        )
+      );
+      const finalized = [];
+      for (const id of [1, 2, 3]) {
+        const confirmations: SignedCeremonyMessage[] = [];
+        for (let count = 0; count < 2; count++) {
+          const msg = await waitForMsg(
+            id,
+            (m) =>
+              m.type === "broadcast" &&
+              (m.payload as SignedCeremonyMessage).kind === "key-confirmation"
+          );
+          confirmations.push(msg.payload as SignedCeremonyMessage);
+        }
+        finalized.push(
+          confirmGroupKey({
+            pending: pending[id - 1],
+            confirmations,
+            identityPublicKeys: identities.pinned,
+          })
+        );
+      }
       expect(finalized[0].publicKeyPackage.groupAddress).toBe(
         finalized[1].publicKeyPackage.groupAddress
       );

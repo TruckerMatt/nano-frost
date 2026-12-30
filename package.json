@@ -1,7 +1,7 @@
 {
   "name": "nano-frost",
-  "version": "0.1.0",
-  "description": "FROST t-of-n threshold signatures (RFC 9591) over Ed25519-BLAKE2b-512 for Nano (XNO) — 2-of-3 escrow, multisig, and social recovery with zero L1 protocol changes",
+  "version": "0.2.0",
+  "description": "FROST t-of-n threshold signatures (RFC 9591 signing) over Ed25519-BLAKE2b-512 for Nano (XNO) — 2-of-3 escrow, multisig, and social recovery with zero L1 protocol changes",
   "license": "MIT",
   "repository": {
     "type": "git",

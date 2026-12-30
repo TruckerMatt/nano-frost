@@ -3,6 +3,8 @@
 import { readFileSync } from "node:fs";
 import { createCeremonyRelay } from "./ceremony-relay.js";
 import { dkgFinalize, dkgRound1, dkgRound2, trustedDealerKeygen } from "./dkg.js";
+import { confirmGroupKey, createKeyConfirmation } from "./group-key.js";
+import { generateCeremonyId, generateIdentityKeypair } from "./identity.js";
 import { verifyNanoSignature, hexToBytes } from "./math.js";
 import { verifySignedNanoStateBlock } from "./nano-block.js";
 import { aggregateSignatures, signRound1, signRound2 } from "./signing.js";
@@ -12,7 +14,7 @@ import type {
   SignedNanoStateBlock,
 } from "./types.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 function getFlag(args: string[], name: string): string | undefined {
   for (let i = 0; i < args.length; i++) {
@@ -61,7 +63,10 @@ Commands:
   verify --pubkey <hex> --sig <hex> --msg <hex>
       Verify a raw Ed25519-BLAKE2b-512 signature.
   relay [--host 127.0.0.1] [--port 8787] [--allow-non-loopback] [--allowed-origins a,b]
+        [--max-room-participants 16] [--max-connections-per-ip 16]
       Start a hardened blind WebSocket ceremony relay for DKG/signing rounds.
+      Set NANO_FROST_AUTH_TOKEN to require bearer authentication (at least 16 characters;
+      mandatory with --allow-non-loopback).
 
 Options:
   -v, --version    Show version
@@ -105,8 +110,9 @@ async function main(): Promise<void> {
     const threshold = parseIntFlag(args, "--threshold", 2);
     const maxSigners = parseIntFlag(args, "--participants", 3);
 
+    const ceremonyId = generateCeremonyId();
     const r1 = Array.from({ length: maxSigners }, (_, idx) =>
-      dkgRound1({ id: idx + 1, threshold, maxSigners })
+      dkgRound1({ id: idx + 1, threshold, maxSigners, ceremonyId })
     );
     const r1Pkgs: DkgRound1Package[] = r1.map((x) => x.round1Package);
 
@@ -117,7 +123,7 @@ async function main(): Promise<void> {
       )
     );
 
-    const finalized = r2.map((x, idx) => {
+    const pending = r2.map((x, idx) => {
       const id = idx + 1;
       const received: DkgRound2SharePackage[] = [];
       for (let j = 0; j < maxSigners; j++) {
@@ -130,6 +136,16 @@ async function main(): Promise<void> {
         received
       );
     });
+
+    // Every participant confirms the same transcript before anyone learns the address.
+    const identities = pending.map(() => generateIdentityKeypair());
+    const identityPublicKeys = Object.fromEntries(identities.map((k, i) => [String(i + 1), k.publicKey]));
+    const confirmations = pending.map((p, i) =>
+      createKeyConfirmation({ pending: p, identityPrivateKey: identities[i].privateKey })
+    );
+    const finalized = pending.map((p) =>
+      confirmGroupKey({ pending: p, confirmations, identityPublicKeys })
+    );
 
     try {
       const pub = finalized[0].publicKeyPackage;
@@ -226,7 +242,14 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "relay") {
-    assertKnownFlags(args, ["--host", "--port", "--allowed-origins"], ["--allow-non-loopback"]);
+    assertKnownFlags(args, [
+      "--host",
+      "--port",
+      "--allowed-origins",
+      "--max-room-participants",
+      "--max-connections-per-ip",
+    ], ["--allow-non-loopback"]);
+    const maxRoomParticipants = parseIntFlag(args, "--max-room-participants", 16);
     const host = getFlag(args, "--host") ?? "127.0.0.1";
     const port = parseIntFlag(args, "--port", 8787);
     if (port < 0 || port > 65535) {
@@ -242,6 +265,9 @@ async function main(): Promise<void> {
       port,
       allowNonLoopback,
       allowedOrigins,
+      authToken: process.env.NANO_FROST_AUTH_TOKEN,
+      maxRoomParticipants,
+      maxConnectionsPerIp: parseIntFlag(args, "--max-connections-per-ip", maxRoomParticipants),
     });
     console.log(`nano-frost ceremony relay listening on ${relay.url}`);
     let shuttingDown = false;

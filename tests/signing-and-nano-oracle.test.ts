@@ -4,9 +4,6 @@ import {
   FrostBlameError,
   FrostError,
   aggregateSignatures,
-  dkgFinalize,
-  dkgRound1,
-  dkgRound2,
   finalizeNanoStateBlock,
   hexToScalar,
   modL,
@@ -16,35 +13,13 @@ import {
   signRound2,
   verifyNanoSignature,
   verifySignedNanoStateBlock,
-  type DkgRound2SharePackage,
   type KeyPackage,
   type PublicKeyPackage,
 } from "../src/index.js";
+import { runFullDkg } from "./helpers.js";
 
 function setupDkg(threshold: number, maxSigners: number) {
-  const r1 = Array.from({ length: maxSigners }, (_, i) =>
-    dkgRound1({ id: i + 1, threshold, maxSigners })
-  );
-  const r1Pkgs = r1.map((x) => x.round1Package);
-  const r2 = r1.map((x) =>
-    dkgRound2(
-      x.secretPackage,
-      r1Pkgs.filter((p) => p.id !== x.round1Package.id)
-    )
-  );
-  const finalized = r2.map((x, idx) => {
-    const id = idx + 1;
-    const received: DkgRound2SharePackage[] = [];
-    for (let j = 0; j < maxSigners; j++) {
-      if (j === idx) continue;
-      received.push(r2[j].outboundShares[String(id)]);
-    }
-    return dkgFinalize(
-      x.secretPackage,
-      r1Pkgs.filter((p) => p.id !== id),
-      received
-    );
-  });
+  const { finalized } = runFullDkg(threshold, maxSigners);
   return {
     keyPackages: finalized.map((f) => f.keyPackage),
     publicKeyPackage: finalized[0].publicKeyPackage,
