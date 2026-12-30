@@ -52,6 +52,7 @@ import {
   dkgFinalize,
   dkgRound1,
   dkgRound2,
+  exportPendingKey,
   finalizeNanoStateBlock,
   generateCeremonyId,
   generateIdentityKeypair,
@@ -100,14 +101,21 @@ const pending = r2.map((x, i) =>
   )
 );
 
-// 3. Confirmation: the address stays hidden until every participant has signed the same transcript.
+// 3. Each participant writes its unconfirmed share to encrypted, durable storage BEFORE confirming.
+//    After a crash, importPendingKey() resumes from here.
+const saved = pending.map((p) => JSON.stringify(exportPendingKey(p)));
+
+// 4. Confirmation: the address stays hidden until every participant has signed the same transcript.
 const confirmations = pending.map((p, i) =>
   createKeyConfirmation({ pending: p, identityPrivateKey: identities[i].privateKey })
 );
 const keys = pending.map((p) => confirmGroupKey({ pending: p, confirmations, identityPublicKeys }));
 const pub = keys[0].publicKeyPackage;
+//    Now store exportKeyPackage(keys[i].keyPackage) and the public key package, forward
+//    keys[i].confirmations to everyone, and fund the address only after ALL participants report
+//    that they finished and stored their share.
 
-// 4. Open the account by receiving 1 XNO. Each signer states what it expects the block to do.
+// 5. Open the account by receiving 1 XNO. Each signer states what it expects the block to do.
 const sourceBlockHash = "AB".repeat(32); // hash of the send block paying pub.groupAddress
 const block = {
   account: pub.groupAddress,
@@ -131,7 +139,7 @@ const results = signers.map((keyPackage, i) =>
   signNanoBlockRound2({ keyPackage, nonces: round1[i].nonces, commitments, block, expected })
 );
 
-// 5. Aggregate and attach a standard Nano signature.
+// 6. Aggregate and attach a standard Nano signature.
 const signature = aggregateSignatures({
   publicKeyPackage: pub,
   commitments,
@@ -141,6 +149,15 @@ const signature = aggregateSignatures({
 const signedBlock = finalizeNanoStateBlock(results[0].prepared, signature);
 // signedBlock is ready for Nano node RPC `process`!
 ```
+
+### If Confirmation Fails
+
+Sending your confirmation is the point of no return. From then on others may release the address and fund it without hearing from you again. **After sending it, never delete your share just because you see an error.**
+
+- **`MISSING_CONFIRMATION`:** wait, or ask any participant to forward the confirmations it has. They are signed, so forwarded copies are as good as originals. Invalid messages are ignored.
+- **`TRANSCRIPT_MISMATCH`:** somebody signed a different transcript. Do not fund the address, and tell everyone not to. Your share is kept. The named participant may have sent a matching confirmation to others, who may already have the address. Collect every confirmation the others received and call `confirmGroupKey()` again: one matching confirmation per participant is enough, even next to a conflicting one.
+- **When may you delete the share (`zeroize()` and the stored export)?** If you never sent your confirmation, at any time. If you did send it, only if a participant you trust tells you directly that it signed a different digest and never yours, because then nobody can complete your version. A conflicting message from the suspect alone proves nothing. When in doubt, keep the share.
+- Restart with a new ceremony ID and new Round 1 packages. Never run or confirm the same ceremony twice.
 
 Do not call `signRound2()` on a hash that somebody sent you. It cannot tell a small payment from one that empties the account.
 
@@ -155,7 +172,7 @@ const dealer = trustedDealerKeygen({
 });
 ```
 
-Send each participant its own `exportKeyPackage(...)` output privately, plus `dealer.publicKeyPackage`. Each participant calls `receiveDealerShare()`, then the same `createKeyConfirmation()` / `confirmGroupKey()` step as above.
+Send each participant its own `exportKeyPackage(...)` output privately, plus `dealer.publicKeyPackage`. Each participant calls `receiveDealerShare()`, then follows steps 3 and 4 above. The dealer knows the address from the start, so it must keep its copies of the shares, and not fund a new address, until `verifyKeyConfirmations()` with `computeDealerDigest()` accepts a confirmation from every participant.
 
 **The original key still works.** Anyone who has the old private key or its seed can still spend alone. Splitting it adds a second way to spend and removes nothing. For real shared custody, run the DKG and move the funds to the new address.
 
@@ -164,13 +181,14 @@ Send each participant its own `exportKeyPackage(...)` output privately, plus `de
 - **Backups:** each participant must back up its own exported key package and the public key package. If fewer than `threshold` shares survive, the funds are lost.
 - **Reusing encryption keys** removes forward secrecy: a leaked long-lived X25519 key would expose every recorded share sent to it. Generate one per ceremony and discard it afterwards.
 - **Timing and memory:** scalar arithmetic uses JavaScript `bigint`, which is not constant-time, and the runtime may keep copies of secrets that `zeroize()` cannot reach. Do not run signers on a machine shared with untrusted code.
-- **Any participant can block a DKG** by staying silent or confirming a different transcript. No funds are at risk, because no address has been released.
+- **Any participant can block a DKG** by staying silent or by sending conflicting confirmations. Funds are at risk only if someone funds the address before everyone has finished and stored a share, or if a member deletes a share after confirming. See "If Confirmation Fails".
+- **The address is not secret:** anyone who sees the Round 1 packages or the dealer's public key package can compute it early. Ignore an address announced by someone else until your own `confirmGroupKey()` returns it.
 - **Legacy blocks:** `signNanoBlockRound2()` refuses accounts whose frontier is a pre-state (legacy) block.
 
 ## Upgrading from 0.1.0
 
 - `dkgRound1()` requires `ceremonyId`. Later rounds take it from the Round 1 secret package.
-- `dkgFinalize()` returns a `PendingGroupKey`. Call `confirmGroupKey()` to get the key packages and address.
+- `dkgFinalize()` returns a `PendingGroupKey`. Store `exportPendingKey()`, exchange `createKeyConfirmation()` messages, and call `confirmGroupKey()` to get the key packages and address.
 - `importKeyPackage()` requires the public key package.
 - `trustedDealerKeygen()` requires `expectedAddress` with `existingSecretScalar`. Use `existingPrivateKey` for a wallet's private key.
 - `createCeremonyRelay({ allowNonLoopback: true })` requires an `authToken` of at least 16 characters.

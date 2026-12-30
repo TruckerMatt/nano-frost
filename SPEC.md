@@ -46,15 +46,24 @@ RFC 9591 leaves distributed key generation out of scope. This is the DKG of the 
 
    `BLAKE2b-256(LP(CTX || ":dkg-transcript:v1") || LP(cid) || BE32(t) || BE32(n) || P_1 || ... || P_n)`
 
-   where `LP(x) = BE32(len(x)) || x` and `P_j = BE32(j) || C_{j,0} || ... || C_{j,t-1} || R_j || z_j`, signs it with its identity key, and broadcasts it. The key and its Nano address MUST NOT be used until the signed digests of **all** $n$ participants have been verified and are equal. On a mismatch the shares are destroyed and the ceremony restarts with a new `cid`.
+   where `LP(x) = BE32(len(x)) || x` and `P_j = BE32(j) || C_{j,0} || ... || C_{j,t-1} || R_j || z_j`, signs it with its identity key, and broadcasts it. The key and its Nano address MUST NOT be used until the signed digests of **all** $n$ participants have been verified and are equal.
+
+   - A participant MUST have its share in durable storage before it sends its confirmation. Others may release and fund the address right after, so a later crash must not lose the share.
+   - A participant MUST sign at most one digest per `cid`.
+   - Invalid messages are ignored. A participant counts as confirmed if **any** validly signed confirmation from it matches, even when conflicting ones exist: confirmations travel over an untrusted relay, and their sender can equivocate on them too.
+   - On a missing or conflicting confirmation the address is withheld and the share MUST be kept. Another participant may already hold matching confirmations from everyone. Destroying the share would then hand the funds to the others.
+   - A participant that finishes SHOULD forward the full set of confirmations to all others, and the address SHOULD NOT be funded until every participant reports that it finished and stored its share.
+   - After sending its confirmation, a participant may discard the share only if it knows that an honest participant signed a different digest and will never sign this one. A conflicting digest from a suspected participant is not evidence of that.
 
 Comparing only the group public key or address is **not** enough. A participant can keep $C_{j,0}$ fixed while sending different higher commitments, with matching shares, to different peers. Every local check then passes and all addresses agree, but honest participants' shares do not combine, and that participant gains a veto over the funds.
+
+**Why this is safe.** An honest participant $A$ releases the address only with a matching signature from every other participant. Hence every honest participant $B$ holds the same transcript as $A$, has verified its share against it, and stored that share before signing. $B$ may still lack a confirmation that another member withholds, but $A$ holds that confirmation and can forward it. What remains outside the protocol: a member that signs without having stored its share, storage lost later, and members that finish but refuse to forward. The last case blocks $B$ from finishing but does not lose its share.
 
 ### 4.2 Trusted Dealer
 For splitting an existing Nano key or quick prototyping, `trustedDealerKeygen` performs Shamir secret sharing directly. Do not use a single dealer for high-value custody.
 
 - The dealer publishes $C_k = [a_k]B$ for $k = 0..t-1$ as `vssCommitment`. Each participant MUST verify $[s_i]B = \sum_k [i^k] C_k$ and $Y = C_0$ (`receiveDealerShare`).
-- Participants then run the confirmation of section 4.1 over the digest `BLAKE2b-256(LP(CTX || ":dealer-commitment:v1") || LP(cid) || BE32(t) || BE32(n) || C_0 || ... || C_{t-1})`, because a dealer could give them different polynomials.
+- Participants then run the confirmation of section 4.1 over the digest `BLAKE2b-256(LP(CTX || ":dealer-commitment:v1") || LP(cid) || BE32(t) || BE32(n) || C_0 || ... || C_{t-1})`, because a dealer could give them different polynomials. The rules on storing, keeping, and forwarding apply unchanged. The dealer itself MUST NOT fund a new address or delete its shares before it has verified a matching confirmation from every participant.
 - An existing 32-byte Nano private key `k` maps to the scalar `LE(clamp(BLAKE2b-512(k)[0..32])) mod L`. The raw key is not a scalar. The expected address is mandatory and must match.
 - The original private key and its seed keep full, single-party control of the account.
 
@@ -80,7 +89,7 @@ A block hash says nothing about its effect: the same operation can send 1 raw or
 - **Never reuse nonces:** `FrostSigningNonces.consume()` burns nonces before validation so forced errors cannot trigger nonce reuse.
 - **Channel security:** DKG Round 2 shares MUST be sent inside `EncryptedPeerEnvelope` using X25519 public keys authenticated by the pinned identity keys (`expectedSenderPubKey` is required by default in `decryptPeerMessage`).
 - **Forward secrecy:** envelopes use static X25519 on both sides, so secrecy after a later key leak depends on generating the X25519 key per ceremony and discarding it afterwards. Identity keys only sign, so leaking one does not expose earlier shares.
-- **Equivocation:** detected by the confirmation in section 4.1, never by comparing addresses alone.
+- **Equivocation:** detected by the confirmation in section 4.1, never by comparing addresses alone. Equivocation on the confirmations themselves can delay a participant but must never make it discard its share.
 - **Fault attribution:** invalid commitments, proofs, and shares throw `FrostBlameError`. A transcript mismatch lists the participants whose digest differs, but does not prove who equivocated.
 - **Side channels:** `bigint` arithmetic is not constant-time and JavaScript cannot guarantee that secrets are erased from memory.
 - **Not audited:** Do not custody high-value mainnet funds until independently cryptographically audited.
