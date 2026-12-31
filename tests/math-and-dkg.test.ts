@@ -18,6 +18,7 @@ import {
   leBytesToScalar,
   modInverse,
   modL,
+  publicKeyToNanoAddress,
   randomScalar,
   scalarMulBase,
   scalarToHex,
@@ -25,33 +26,7 @@ import {
   trustedDealerKeygen,
 } from "../src/index.js";
 import type { DkgRound1Package, DkgRound2SharePackage } from "../src/index.js";
-
-function runFullDkg(threshold: number, maxSigners: number) {
-  const r1 = Array.from({ length: maxSigners }, (_, i) =>
-    dkgRound1({ id: i + 1, threshold, maxSigners })
-  );
-  const r1Pkgs = r1.map((x) => x.round1Package);
-  const r2 = r1.map((x) =>
-    dkgRound2(
-      x.secretPackage,
-      r1Pkgs.filter((p) => p.id !== x.round1Package.id)
-    )
-  );
-  const finalized = r2.map((x, idx) => {
-    const id = idx + 1;
-    const received: DkgRound2SharePackage[] = [];
-    for (let j = 0; j < maxSigners; j++) {
-      if (j === idx) continue;
-      received.push(r2[j].outboundShares[String(id)]);
-    }
-    return dkgFinalize(
-      x.secretPackage,
-      r1Pkgs.filter((p) => p.id !== id),
-      received
-    );
-  });
-  return { r1, r1Pkgs, r2, finalized };
-}
+import { runFullDkg } from "./helpers.js";
 
 function flipLastByteHex(hex: string): string {
   const b = hexToBytes(hex);
@@ -115,6 +90,7 @@ describe("Ed25519 scalar & point strictness", () => {
       threshold: 3,
       maxSigners: 5,
       existingSecretScalar: scalarToHex(secret),
+      expectedAddress: publicKeyToNanoAddress(encodePointHex(scalarMulBase(secret))),
     });
 
     const subset = [1, 3, 5];
@@ -147,10 +123,13 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
     expect(imported.verifyingShare).toBe(dealer.keyPackages["1"].verifyingShare);
 
     expect(() =>
-      importKeyPackage({
-        ...exported,
-        signingShareHex: scalarToHex(modL(hexToScalar(exported.signingShareHex) + 1n)),
-      })
+      importKeyPackage(
+        {
+          ...exported,
+          signingShareHex: scalarToHex(modL(hexToScalar(exported.signingShareHex) + 1n)),
+        },
+        dealer.publicKeyPackage
+      )
     ).toThrow(FrostError);
 
     expect(() => importKeyPackage(exported, other.publicKeyPackage)).toThrow(/MISMATCH|does not match/i);
@@ -176,6 +155,13 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
         r1[0].secretPackage,
         r1Pkgs.filter((p) => p.id !== 1),
         "session-B"
+      )
+    ).toThrow(/CEREMONY_MISMATCH|differs/);
+    const otherSession = dkgRound1({ id: 1, threshold: 2, maxSigners: 3, ceremonyId: "session-B" });
+    expect(() =>
+      dkgRound2(
+        otherSession.secretPackage,
+        r1Pkgs.filter((p) => p.id !== 1)
       )
     ).toThrow(FrostBlameError);
   });
@@ -205,7 +191,7 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
   });
 
   it("zeroes secret polynomial coefficients after DKG round 2", () => {
-    const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3 }));
+    const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3, ceremonyId: "test-ceremony" }));
     const r1Pkgs = r1.map((x) => x.round1Package);
     expect(JSON.stringify(r1[0].secretPackage)).toContain("REDACTED");
     dkgRound2(
@@ -217,7 +203,7 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
 
   it("attributes bad PoK, bad commitment count, and bad VSS share via FrostBlameError", () => {
     // Bad PoK from participant 2
-    const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3 }));
+    const r1 = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3, ceremonyId: "test-ceremony" }));
     const badPkg: DkgRound1Package = {
       ...r1[1].round1Package,
       proofOfKnowledge: {
@@ -234,7 +220,7 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
     }
 
     // Bad commitment count from participant 3
-    const r1b = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3 }));
+    const r1b = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3, ceremonyId: "test-ceremony" }));
     const shortPkg: DkgRound1Package = {
       ...r1b[2].round1Package,
       commitments: [r1b[2].round1Package.commitments[0]],
@@ -248,7 +234,7 @@ describe("Trusted dealer and 2-round Pedersen DKG", () => {
     }
 
     // Bad VSS share from participant 3 in finalize
-    const r1c = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3 }));
+    const r1c = [1, 2, 3].map((id) => dkgRound1({ id, threshold: 2, maxSigners: 3, ceremonyId: "test-ceremony" }));
     const r1cPkgs = r1c.map((x) => x.round1Package);
     const r2c = r1c.map((x) =>
       dkgRound2(

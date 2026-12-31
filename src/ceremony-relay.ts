@@ -15,6 +15,7 @@ import {
 } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
+import { assertValidCeremonyId, decodeStrictBase64, lengthPrefixedParts } from "./encoding.js";
 import { assertValidParticipantId } from "./math.js";
 import {
   FrostError,
@@ -24,8 +25,7 @@ import {
 
 const ZERO32 = Buffer.alloc(32);
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
-const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const MAX_CEREMONY_ID_LEN = 128;
+const MIN_PUBLIC_TOKEN_LEN = 16;
 
 export interface PeerEncryptionKeypair {
   /** X25519 public key encoded as SPKI DER base64. */
@@ -34,51 +34,17 @@ export interface PeerEncryptionKeypair {
   privateKey: string;
 }
 
-/** Generates a fresh X25519 keypair for encrypting DKG Round 2 private shares. */
+/**
+ * Generates an X25519 keypair for encrypting DKG Round 2 private shares. Generate one per ceremony,
+ * publish it with createDkgRound1Message() so the pinned identity key vouches for it, and discard the
+ * private key once the ceremony ends. A long-lived key would let a later leak expose recorded shares.
+ */
 export function generatePeerEncryptionKeypair(): PeerEncryptionKeypair {
   const { publicKey, privateKey } = generateKeyPairSync("x25519");
   return {
     publicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     privateKey: privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
   };
-}
-
-function assertValidCeremonyId(ceremonyId: string): void {
-  if (
-    typeof ceremonyId !== "string" ||
-    ceremonyId.length === 0 ||
-    ceremonyId.length > MAX_CEREMONY_ID_LEN
-  ) {
-    throw new FrostError(
-      "INVALID_CEREMONY_ID",
-      `ceremonyId must be a non-empty string up to ${MAX_CEREMONY_ID_LEN} characters`
-    );
-  }
-}
-
-function decodeStrictBase64(value: unknown, field: string, allowEmpty = false): Buffer {
-  if (typeof value !== "string" || !STRICT_B64_RE.test(value)) {
-    throw new FrostError("INVALID_ENVELOPE", `Field ${field} must be valid canonical base64`);
-  }
-  const buf = Buffer.from(value, "base64");
-  if (buf.toString("base64") !== value) {
-    throw new FrostError("INVALID_ENVELOPE", `Field ${field} must use canonical base64 padding bits`);
-  }
-  if (!allowEmpty && buf.length === 0) {
-    throw new FrostError("INVALID_ENVELOPE", `Field ${field} must not be empty`);
-  }
-  return buf;
-}
-
-function lengthPrefixedParts(...parts: (string | number)[]): Buffer {
-  const chunks: Buffer[] = [];
-  for (const part of parts) {
-    const b = Buffer.from(String(part), "utf8");
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(b.length, 0);
-    chunks.push(len, b);
-  }
-  return Buffer.concat(chunks);
 }
 
 function deriveEnvelopeKey(
@@ -356,7 +322,7 @@ export interface CeremonyRelayOptions {
   host?: string;
   /** Listening port (0 = ephemeral). */
   port?: number;
-  /** Allow non-loopback bind/Host headers (defaults to false). */
+  /** Allow non-loopback bind/Host headers (defaults to false). Requires authToken. */
   allowNonLoopback?: boolean;
   /** Optional explicit Origin allowlist (required for browser Origins when allowNonLoopback is true). */
   allowedOrigins?: readonly string[];
@@ -366,7 +332,7 @@ export interface CeremonyRelayOptions {
   maxPayloadBytes?: number;
   /** Max outbound buffered bytes per socket before closing slow consumer (default 256 KiB). */
   maxBufferedBytes?: number;
-  /** Max concurrent sockets per client IP (default 10). */
+  /** Max concurrent sockets per client IP (default: maxRoomParticipants, so one NAT can host a full room). */
   maxConnectionsPerIp?: number;
   /** Max concurrent ceremony rooms (default 64). */
   maxRooms?: number;
@@ -472,6 +438,9 @@ interface RelayClient {
  * Starts a hardened blind WebSocket ceremony relay for coordinating FROST DKG
  * and signing rounds. The relay only forwards public broadcasts and strictly
  * allowlisted encrypted peer envelopes (it never sees secret shares).
+ *
+ * The relay does not prove who sent a message: anyone holding the token can claim a free participant
+ * ID. Sign broadcasts with signCeremonyMessage() and verify them against pinned identity keys.
  */
 export async function createCeremonyRelay(
   options: CeremonyRelayOptions = {}
@@ -492,15 +461,24 @@ export async function createCeremonyRelay(
       `Refusing to bind ceremony relay to non-loopback host "${host}" without allowNonLoopback: true`
     );
   }
+  if (allowNonLoopback && (authToken === undefined || authToken.length < MIN_PUBLIC_TOKEN_LEN)) {
+    throw new FrostError(
+      "AUTH_TOKEN_REQUIRED",
+      `A relay reachable beyond loopback requires an authToken of at least ${MIN_PUBLIC_TOKEN_LEN} characters`
+    );
+  }
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new FrostError("INVALID_OPTION", `port must be an integer in [0, 65535], got ${String(port)}`);
   }
 
   const maxPayloadBytes = assertPositiveInt(options.maxPayloadBytes ?? 32 * 1024, "maxPayloadBytes");
   const maxBufferedBytes = assertPositiveInt(options.maxBufferedBytes ?? 256 * 1024, "maxBufferedBytes");
-  const maxConnectionsPerIp = assertPositiveInt(options.maxConnectionsPerIp ?? 10, "maxConnectionsPerIp");
   const maxRooms = assertPositiveInt(options.maxRooms ?? 64, "maxRooms");
   const maxRoomParticipants = assertPositiveInt(options.maxRoomParticipants ?? 16, "maxRoomParticipants");
+  const maxConnectionsPerIp = assertPositiveInt(
+    options.maxConnectionsPerIp ?? maxRoomParticipants,
+    "maxConnectionsPerIp"
+  );
   const maxMessagesPerSec = assertPositiveInt(options.maxMessagesPerSec ?? 30, "maxMessagesPerSec");
   const burstLimit = assertPositiveInt(options.burstLimit ?? 60, "burstLimit");
   const heartbeatIntervalMs = assertPositiveInt(options.heartbeatIntervalMs ?? 30_000, "heartbeatIntervalMs");
@@ -628,6 +606,12 @@ export async function createCeremonyRelay(
 
       cb(true);
     },
+  });
+
+  // ws re-emits HTTP server errors here; without a listener they would crash the process.
+  let listening = false;
+  wss.on("error", (err) => {
+    if (listening) console.error(`Ceremony relay server error: ${err.message}`);
   });
 
   const heartbeatTimer = setInterval(() => {
@@ -844,10 +828,15 @@ export async function createCeremonyRelay(
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => reject(err);
+    const onError = (err: Error) => {
+      clearInterval(heartbeatTimer);
+      wss.close();
+      reject(err);
+    };
     server.once("error", onError);
     server.listen(port, host, () => {
       server.off("error", onError);
+      listening = true;
       resolve();
     });
   });

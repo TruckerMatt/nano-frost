@@ -1,6 +1,17 @@
-// Trusted dealer key generation and 2-round Pedersen DKG (RFC 9591) for Nano FROST.
+// Trusted dealer key generation and 2-round Pedersen DKG for Nano FROST.
+// RFC 9591 leaves DKG out of scope; this is the DKG of the original FROST paper (Komlo-Goldberg,
+// ia.cr/2020/852), which assumes all participants see the same Round 1 broadcasts. The group-key
+// confirmation step in group-key.ts enforces that assumption.
 
-import { publicKeyToNanoAddress } from "./blake2b.js";
+import { blake2b, hexToBytes, nanoAddressToPublicKey, publicKeyToNanoAddress } from "./blake2b.js";
+import { assertValidCeremonyId } from "./encoding.js";
+import {
+  PendingGroupKey,
+  computeDealerDigest,
+  computeDkgTranscriptDigest,
+  evalCommitmentPolynomial,
+  verifyPublicKeyPackage,
+} from "./group-key.js";
 import {
   assertValidParticipantId,
   assertValidThresholdParams,
@@ -11,6 +22,7 @@ import {
   hashDkgPok,
   hexToScalar,
   IDENTITY,
+  leBytesToBigInt,
   leBytesToScalar,
   modL,
   randomScalar,
@@ -59,23 +71,12 @@ function commitPolynomial(coeffs: readonly bigint[]): EdPoint[] {
   return coeffs.map((a) => scalarMulBase(a));
 }
 
-/** Evaluates commitment polynomial sum_{k=0}^{t-1} [x^k] C_k. */
-function evalCommitmentPolynomial(commitments: readonly EdPoint[], x: bigint): EdPoint {
-  let acc = IDENTITY;
-  let xPow = 1n;
-  for (let k = 0; k < commitments.length; k++) {
-    acc = acc.add(scalarMul(commitments[k], xPow));
-    xPow = modL(xPow * x);
-  }
-  return acc;
-}
-
 /** Generates a Schnorr proof of knowledge of a_0 corresponding to C_0 = [a_0]B. */
 function createProofOfKnowledge(
   id: ParticipantId,
   a0: bigint,
   C0: EdPoint,
-  ceremonyId?: string
+  ceremonyId: string
 ): { R: string; z: string } {
   const k = randomScalar();
   const R = scalarMulBase(k);
@@ -87,8 +88,9 @@ function createProofOfKnowledge(
   };
 }
 
-/** Verifies a participant's Schnorr PoK bound to its ID, commitment C_{j,0}, and optional ceremonyId. */
-export function verifyDkgProofOfKnowledge(pkg: DkgRound1Package, ceremonyId?: string): void {
+/** Verifies a participant's Schnorr PoK bound to its ID, commitment C_{j,0}, and ceremonyId. */
+export function verifyDkgProofOfKnowledge(pkg: DkgRound1Package, ceremonyId: string): void {
+  assertValidCeremonyId(ceremonyId);
   assertValidParticipantId(pkg.id);
   if (!pkg.commitments || pkg.commitments.length === 0) {
     throw new FrostBlameError(pkg.id, "INVALID_COMMITMENTS", "Missing VSS commitments");
@@ -115,22 +117,69 @@ export function verifyDkgProofOfKnowledge(pkg: DkgRound1Package, ceremonyId?: st
   }
 }
 
+/** Expands a 32-byte Nano private key to its signing scalar: clamp(BLAKE2b-512(key)[0..32]) mod L. */
+function nanoPrivateKeyToScalar(privateKey: string | Uint8Array): bigint {
+  let keyBytes: Uint8Array;
+  if (typeof privateKey === "string") {
+    if (!/^[0-9a-fA-F]{64}$/.test(privateKey)) {
+      throw new FrostError("INVALID_PRIVATE_KEY", "existingPrivateKey must be a 64-character hex string");
+    }
+    keyBytes = hexToBytes(privateKey);
+  } else {
+    if (!(privateKey instanceof Uint8Array) || privateKey.length !== 32) {
+      throw new FrostError("INVALID_PRIVATE_KEY", "existingPrivateKey must be exactly 32 bytes");
+    }
+    keyBytes = new Uint8Array(privateKey);
+  }
+  const expanded = blake2b(keyBytes, 64);
+  try {
+    expanded[0] &= 248;
+    expanded[31] &= 127;
+    expanded[31] |= 64;
+    return modL(leBytesToBigInt(expanded.subarray(0, 32)));
+  } finally {
+    expanded.fill(0);
+    keyBytes.fill(0);
+  }
+}
+
 /**
  * Trusted dealer Shamir secret sharing (for migration of an existing Nano key
  * or quick demos). Prefer 2-round Pedersen DKG for high-value custody so no
  * single machine ever sees the full group secret scalar.
+ *
+ * Splitting an existing key does not revoke it: whoever holds the original private key or its seed
+ * can still spend alone. Move funds to a DKG address if that matters.
+ *
+ * The dealer knows the address from the start. Do not fund it or delete the dealer's shares before
+ * verifyKeyConfirmations() accepts a confirmation from every participant.
+ *
+ * Send each participant its ExportedKeyPackage privately plus the publicKeyPackage. Participants must
+ * accept them with receiveDealerShare() and confirmGroupKey(), not by importing them directly.
  */
 export function trustedDealerKeygen(options: {
   threshold: number;
   maxSigners: number;
-  /** Optional existing Nano private scalar (32B LE hex or bytes). */
+  /** Existing 32-byte Nano private key (as wallets export it), hex or bytes. */
+  existingPrivateKey?: string | Uint8Array;
+  /**
+   * Existing signing scalar already reduced mod L (32B LE hex or bytes). This is NOT a Nano private
+   * key; use existingPrivateKey for that.
+   */
   existingSecretScalar?: string | Uint8Array;
+  /** Address the existing key controls. Required with either option above; must match. */
+  expectedAddress?: string;
 }): DealerKeygenResult {
   const { threshold, maxSigners } = options;
   assertValidThresholdParams(threshold, maxSigners);
 
   let fixedSecret: bigint | undefined;
-  if (options.existingSecretScalar !== undefined) {
+  if (options.existingPrivateKey !== undefined && options.existingSecretScalar !== undefined) {
+    throw new FrostError("INVALID_OPTION", "Pass existingPrivateKey or existingSecretScalar, not both");
+  }
+  if (options.existingPrivateKey !== undefined) {
+    fixedSecret = nanoPrivateKeyToScalar(options.existingPrivateKey);
+  } else if (options.existingSecretScalar !== undefined) {
     if (typeof options.existingSecretScalar === "string") {
       fixedSecret = hexToScalar(options.existingSecretScalar);
     } else {
@@ -138,6 +187,22 @@ export function trustedDealerKeygen(options: {
     }
     if (fixedSecret === 0n) {
       throw new FrostError("ZERO_SECRET", "existingSecretScalar must be non-zero");
+    }
+  }
+  if (fixedSecret !== undefined) {
+    const expected =
+      typeof options.expectedAddress === "string" ? nanoAddressToPublicKey(options.expectedAddress) : null;
+    if (!expected) {
+      throw new FrostError(
+        "EXPECTED_ADDRESS_REQUIRED",
+        "expectedAddress (the address the existing key controls) is required when importing a key"
+      );
+    }
+    if (publicKeyToNanoAddress(encodePoint(scalarMulBase(fixedSecret))) !== publicKeyToNanoAddress(expected)) {
+      throw new FrostError(
+        "ADDRESS_MISMATCH",
+        "The supplied key does not control expectedAddress (is it a Nano private key passed as existingSecretScalar?)"
+      );
     }
   }
 
@@ -149,6 +214,7 @@ export function trustedDealerKeygen(options: {
   }
   const groupPublicKey = encodePointHex(groupPoint);
   const groupAddress = publicKeyToNanoAddress(encodePoint(groupPoint));
+  const vssCommitment = commitPolynomial(coeffs).map(encodePointHex);
 
   const verifyingShares: Record<string, string> = {};
   const keyPackages: Record<string, KeyPackage> = {};
@@ -186,8 +252,26 @@ export function trustedDealerKeygen(options: {
       verifyingShares,
       groupPublicKey,
       groupAddress,
+      vssCommitment,
     },
   };
+}
+
+/**
+ * Participant side of trusted-dealer key generation (RFC 9591 Appendix C.2 vss_verify): checks the
+ * received share against the dealer's published coefficient commitments. The result stays pending
+ * until every participant confirms seeing the same commitments (see PendingGroupKey for the steps,
+ * including storing the share with exportPendingKey() before confirming).
+ */
+export function receiveDealerShare(params: {
+  ceremonyId: string;
+  keyPackage: ExportedKeyPackage;
+  publicKeyPackage: PublicKeyPackage;
+}): PendingGroupKey {
+  const digest = computeDealerDigest(params.ceremonyId, params.publicKeyPackage);
+  const publicKeyPackage = verifyPublicKeyPackage(params.publicKeyPackage);
+  const keyPackage = importKeyPackage(params.keyPackage, publicKeyPackage);
+  return new PendingGroupKey(params.ceremonyId, digest, keyPackage, publicKeyPackage);
 }
 
 /**
@@ -199,13 +283,14 @@ export function dkgRound1(options: {
   id: ParticipantId;
   threshold: number;
   maxSigners: number;
-  /** Optional ceremony/session ID bound into the Schnorr PoK to prevent cross-ceremony replay. */
-  ceremonyId?: string;
+  /** Ceremony ID shared by all participants, bound into the PoK. Never reuse one (generateCeremonyId()). */
+  ceremonyId: string;
 }): {
   secretPackage: DkgRound1SecretPackage;
   round1Package: DkgRound1Package;
 } {
   const { id, threshold, maxSigners, ceremonyId } = options;
+  assertValidCeremonyId(ceremonyId);
   assertValidParticipantId(id);
   assertValidThresholdParams(threshold, maxSigners);
   if (id > maxSigners) {
@@ -239,6 +324,7 @@ export function dkgRound1(options: {
   coeffs.fill(0n);
 
   const secretPackage: DkgRound1SecretPackage = {
+    ceremonyId,
     id,
     threshold,
     maxSigners,
@@ -260,6 +346,15 @@ export function dkgRound1(options: {
   return { secretPackage, round1Package: publicClone };
 }
 
+/** Uses the ceremony ID fixed in Round 1; a caller-supplied one may only repeat it. */
+function resolveCeremonyId(stored: string, supplied: string | undefined): string {
+  assertValidCeremonyId(stored);
+  if (supplied !== undefined && supplied !== stored) {
+    throw new FrostError("CEREMONY_MISMATCH", "ceremonyId differs from the one used in DKG Round 1");
+  }
+  return stored;
+}
+
 function readSecretShareScalar(sv: SecretShareValue): bigint {
   const bytes = sv.toBytes();
   let s = 0n;
@@ -279,12 +374,13 @@ function readSecretShareScalar(sv: SecretShareValue): bigint {
 export function dkgRound2(
   round1Secret: DkgRound1SecretPackage,
   peerRound1Packages: readonly DkgRound1Package[],
-  ceremonyId?: string
+  expectedCeremonyId?: string
 ): {
   secretPackage: DkgRound2SecretPackage;
   outboundShares: Record<string, DkgRound2SharePackage>;
 } {
   const { id, threshold, maxSigners } = round1Secret;
+  const ceremonyId = resolveCeremonyId(round1Secret.ceremonyId, expectedCeremonyId);
   assertValidParticipantId(id);
   assertValidThresholdParams(threshold, maxSigners);
   if (id > maxSigners) {
@@ -368,6 +464,7 @@ export function dkgRound2(
   }
 
   const secretPackage: DkgRound2SecretPackage = {
+    ceremonyId,
     id,
     threshold,
     maxSigners,
@@ -393,18 +490,20 @@ export function dkgRound2(
  * Pedersen DKG Finalize:
  * Verifies every received Feldman VSS share s_{j->i}: [s_{j->i}]B === sum_{k=0}^{t-1} [i^k] C_{j,k}.
  * Throws FrostBlameError(j, ...) if peer j sent a bad share.
- * Computes long-term share s_i, group public key Y, Nano group address, and public verifying shares Y_m.
+ * Computes long-term share s_i, group public key Y, and public verifying shares Y_m.
+ *
+ * Returns a PendingGroupKey, not an address. Passing these checks does NOT prove that the other
+ * participants received the same commitments: store exportPendingKey(), exchange
+ * createKeyConfirmation() messages, and call confirmGroupKey() before using or funding the key.
  */
 export function dkgFinalize(
   round2Secret: DkgRound2SecretPackage,
   peerRound1Packages: readonly DkgRound1Package[],
   receivedShares: readonly DkgRound2SharePackage[],
-  ceremonyId?: string
-): {
-  keyPackage: KeyPackage;
-  publicKeyPackage: PublicKeyPackage;
-} {
+  expectedCeremonyId?: string
+): PendingGroupKey {
   const { id, threshold, maxSigners, ownRound1Package } = round2Secret;
+  const ceremonyId = resolveCeremonyId(round2Secret.ceremonyId, expectedCeremonyId);
   assertValidParticipantId(id);
   assertValidThresholdParams(threshold, maxSigners);
   if (id > maxSigners) {
@@ -523,30 +622,26 @@ export function dkgFinalize(
     aggregatedShare = modL(aggregatedShare + sji);
   }
 
-  // Compute group public key Y = sum_{j=1}^n C_{j,0}.
-  let groupPoint = IDENTITY;
+  // Sum all commitments coefficient-wise: the group polynomial's commitments, with Y = C_0.
+  const groupCommitments: EdPoint[] = Array.from({ length: threshold }, () => IDENTITY);
   for (let m = 1; m <= maxSigners; m++) {
     const c = allRound1.get(m);
     if (!c) {
       throw new FrostError("MISSING_PARTICIPANT", `Missing Round 1 package for participant ${m}`);
     }
-    groupPoint = groupPoint.add(c[0]);
+    for (let k = 0; k < threshold; k++) groupCommitments[k] = groupCommitments[k].add(c[k]);
   }
+  const groupPoint = groupCommitments[0];
   if (groupPoint.is0()) {
     throw new FrostError("IDENTITY_GROUP_KEY", "Aggregated group public key resolved to identity");
   }
   const groupPublicKey = encodePointHex(groupPoint);
   const groupAddress = publicKeyToNanoAddress(encodePoint(groupPoint));
 
-  // Compute verifying share Y_m = sum_{j=1}^n sum_{k=0}^{t-1} [m^k] C_{j,k} for every m.
+  // Compute verifying share Y_m = sum_{k=0}^{t-1} [m^k] C_k for every m.
   const verifyingShares: Record<string, string> = {};
   for (let m = 1; m <= maxSigners; m++) {
-    let ym = IDENTITY;
-    const xm = BigInt(m);
-    for (let j = 1; j <= maxSigners; j++) {
-      const c = allRound1.get(j)!;
-      ym = ym.add(evalCommitmentPolynomial(c, xm));
-    }
+    const ym = evalCommitmentPolynomial(groupCommitments, BigInt(m));
     if (ym.is0()) {
       throw new FrostError(
         "IDENTITY_VERIFYING_SHARE",
@@ -580,9 +675,16 @@ export function dkgFinalize(
     verifyingShares,
     groupPublicKey,
     groupAddress,
+    vssCommitment: groupCommitments.map(encodePointHex),
   };
 
-  return { keyPackage, publicKeyPackage };
+  const transcriptDigest = computeDkgTranscriptDigest({
+    ceremonyId,
+    threshold,
+    maxSigners,
+    round1Packages: [ownRound1Package, ...peerRound1Packages],
+  });
+  return new PendingGroupKey(ceremonyId, transcriptDigest, keyPackage, publicKeyPackage);
 }
 
 /** Explicit opt-in export helper when persisting a KeyPackage to an encrypted store. */
@@ -600,16 +702,25 @@ export function exportKeyPackage(pkg: KeyPackage): ExportedKeyPackage {
 }
 
 /**
- * Imports an ExportedKeyPackage and validates internal consistency ([s_i]B === Y_i).
- * Pass `expectedPublicKeyPackage` (authenticated out-of-band) to prevent groupPublicKey substitution.
+ * Reloads an ExportedKeyPackage that this participant already confirmed and stored. Checks
+ * [s_i]B === Y_i and that the share belongs to `expectedPublicKeyPackage`, which must come from
+ * confirmGroupKey() and not from whoever supplied the key package. To accept a share from a dealer
+ * for the first time use receiveDealerShare().
  */
 export function importKeyPackage(
   data: ExportedKeyPackage,
-  expectedPublicKeyPackage?: PublicKeyPackage
+  expectedPublicKeyPackage: PublicKeyPackage
 ): KeyPackage {
   if (!data || typeof data !== "object" || data.ciphersuite !== CIPHERSUITE) {
     throw new FrostError("UNSUPPORTED_CIPHERSUITE", `Unsupported ciphersuite: ${data?.ciphersuite}`);
   }
+  if (!expectedPublicKeyPackage) {
+    throw new FrostError(
+      "PUBLIC_KEY_PACKAGE_REQUIRED",
+      "expectedPublicKeyPackage is required to detect inconsistent shares or a substituted group key"
+    );
+  }
+  const expected = verifyPublicKeyPackage(expectedPublicKeyPackage);
   assertValidParticipantId(data.id);
   assertValidThresholdParams(data.threshold, data.maxSigners);
   if (data.id > data.maxSigners) {
@@ -627,28 +738,16 @@ export function importKeyPackage(
   }
   const verifyingShareHex = encodePointHex(Yi);
   const groupPublicKeyHex = encodePointHex(Y);
-  if (expectedPublicKeyPackage) {
-    const shareKey = String(data.id);
-    const expectedShare =
-      expectedPublicKeyPackage.verifyingShares &&
-      Object.hasOwn(expectedPublicKeyPackage.verifyingShares, shareKey)
-        ? expectedPublicKeyPackage.verifyingShares[shareKey]
-        : undefined;
-    if (
-      expectedPublicKeyPackage.ciphersuite !== CIPHERSUITE ||
-      expectedPublicKeyPackage.threshold !== data.threshold ||
-      expectedPublicKeyPackage.maxSigners !== data.maxSigners ||
-      typeof expectedPublicKeyPackage.groupPublicKey !== "string" ||
-      expectedPublicKeyPackage.groupPublicKey.toLowerCase() !== groupPublicKeyHex ||
-      expectedPublicKeyPackage.groupAddress !== derivedAddress ||
-      typeof expectedShare !== "string" ||
-      expectedShare.toLowerCase() !== verifyingShareHex
-    ) {
-      throw new FrostError(
-        "KEY_PACKAGE_MISMATCH",
-        "ExportedKeyPackage does not match authenticated PublicKeyPackage"
-      );
-    }
+  if (
+    expected.threshold !== data.threshold ||
+    expected.maxSigners !== data.maxSigners ||
+    expected.groupPublicKey !== groupPublicKeyHex ||
+    expected.verifyingShares[String(data.id)] !== verifyingShareHex
+  ) {
+    throw new FrostError(
+      "KEY_PACKAGE_MISMATCH",
+      "ExportedKeyPackage does not match authenticated PublicKeyPackage"
+    );
   }
   return {
     ciphersuite: CIPHERSUITE,

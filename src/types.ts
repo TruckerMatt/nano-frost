@@ -1,4 +1,4 @@
-// Core types and errors for FROST-ED25519-BLAKE2B-NANO-v1 (RFC 9591).
+// Core types and errors for FROST-ED25519-BLAKE2B-NANO-v1 (RFC 9591 signing; DKG from the FROST paper).
 
 /** Non-zero participant identifier in [1, 255]. */
 export type ParticipantId = number;
@@ -112,6 +112,25 @@ export interface ExportedKeyPackage {
   groupAddress: string;
 }
 
+/**
+ * SECRET. Unconfirmed key, exported so a ceremony can be resumed after a crash. Not a finished key:
+ * it names no address on purpose, and nothing derived from it may be funded before confirmGroupKey().
+ */
+export interface ExportedPendingKey {
+  readonly format: "nano-frost-pending-key";
+  readonly v: 1;
+  readonly status: "UNCONFIRMED-DO-NOT-FUND";
+  readonly ceremonyId: string;
+  readonly transcriptDigest: HexString;
+  readonly id: ParticipantId;
+  readonly threshold: number;
+  readonly maxSigners: number;
+  readonly signingShareHex: HexString;
+  readonly vssCommitment: readonly HexString[];
+  /** Detects storage damage. */
+  readonly checksum: HexString;
+}
+
 /** Public-only verification material shared with coordinators and auditors. */
 export interface PublicKeyPackage {
   readonly ciphersuite: Ciphersuite;
@@ -123,6 +142,11 @@ export interface PublicKeyPackage {
   readonly groupPublicKey: HexString;
   /** Nano address encoded from groupPublicKey (`nano_...`). */
   readonly groupAddress: string;
+  /**
+   * Group VSS commitments [a_0]B .. [a_{t-1}]B (32B compressed hex each). C_0 is the group key and
+   * Y_i = sum_k [i^k] C_k. Always produced since v0.2.0; absent only in packages stored by v0.1.0.
+   */
+  readonly vssCommitment?: readonly HexString[];
 }
 
 /** Round 1 broadcast package from a participant in Pedersen DKG. */
@@ -141,6 +165,7 @@ export interface DkgRound1Package {
 
 /** Private state retained by a participant between DKG Round 1 and Round 2. */
 export interface DkgRound1SecretPackage {
+  readonly ceremonyId: string;
   readonly id: ParticipantId;
   readonly threshold: number;
   readonly maxSigners: number;
@@ -162,6 +187,7 @@ export interface DkgRound2SharePackage {
 
 /** Private state retained by a participant between DKG Round 2 and Finalize. */
 export interface DkgRound2SecretPackage {
+  readonly ceremonyId: string;
   readonly id: ParticipantId;
   readonly threshold: number;
   readonly maxSigners: number;
@@ -230,7 +256,7 @@ export interface EncryptedPeerEnvelope {
   readonly ceremonyId: string;
   readonly from: ParticipantId;
   readonly to: ParticipantId;
-  /** Sender ephemeral/static X25519 public key (SPKI DER base64). */
+  /** Sender X25519 public key (SPKI DER base64). Use a fresh key per ceremony for forward secrecy. */
   readonly senderPubKey: string;
   /** 12-byte random AES-256-GCM IV (base64). */
   readonly iv: string;
@@ -238,6 +264,17 @@ export interface EncryptedPeerEnvelope {
   readonly tag: string;
   /** Ciphertext (base64). */
   readonly ciphertext: string;
+}
+
+/** Ceremony message signed with the sender's pinned Ed25519 identity key. */
+export interface SignedCeremonyMessage {
+  readonly v: 1;
+  readonly ceremonyId: string;
+  readonly from: ParticipantId;
+  readonly kind: string;
+  readonly payload: string;
+  /** Ed25519 signature (base64) over ceremonyId, from, kind, and payload. */
+  readonly signature: string;
 }
 
 /** Output of trustedDealerKeygen(). */

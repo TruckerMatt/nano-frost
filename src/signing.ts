@@ -8,6 +8,7 @@ import {
   computeChallenge,
   computeGroupCommitment,
   decodePointStrict,
+  decodeSigningCommitments,
   encodePointHex,
   hashH3,
   hexToScalar,
@@ -197,6 +198,11 @@ function readSigningShareScalar(keyPackage: KeyPackage): bigint {
  * FROST Signing Round 2:
  * Consumes (and destroys) `nonces` BEFORE validating inputs so a malicious
  * coordinator cannot trick a signer into reusing nonces via forced errors.
+ *
+ * UNSAFE for Nano blocks received from someone else: `message` is an opaque hash, so this cannot tell
+ * a small payment from one that empties the account. Use signNanoBlockRound2() instead. If you must
+ * call this directly, rebuild the hash yourself from block fields you have checked.
+ *
  * Returns the participant's partial signature share z_i.
  */
 export function signRound2(params: {
@@ -282,8 +288,7 @@ export function signRound2(params: {
   const zi = modL(di + modL(ei * rhoI) + modL(modL(lambdaI * si) * c));
 
   // Self-check partial share consistency before sending.
-  const Di = decodePointStrict(ownCommitted.hiding);
-  const Ei = decodePointStrict(ownCommitted.binding);
+  const { D: Di, E: Ei } = decodeSigningCommitments(ownCommitted);
   const Yi = decodePointStrict(keyPackage.verifyingShare);
   if (!scalarMulBase(zi).equals(Di.add(scalarMul(Ei, rhoI)).add(scalarMul(Yi, modL(lambdaI * c))))) {
     throw new FrostError("SELF_SHARE_INVALID", "Computed partial signature failed self-verification");
@@ -395,8 +400,7 @@ export function aggregateSignatures(params: {
     }
 
     const Yi = decodePointStrict(verifyingShareHex);
-    const Di = decodePointStrict(com.hiding);
-    const Ei = decodePointStrict(com.binding);
+    const { D: Di, E: Ei } = decodeSigningCommitments(com);
     const rhoI = bindingFactors.get(sigShare.id)!;
     const lambdaI = lagrangeCoefficient(sigShare.id, signerIds);
 
